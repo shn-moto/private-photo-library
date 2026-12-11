@@ -5889,6 +5889,16 @@ def get_face_thumbnail(face_id: int):
         # fast_mode may return smaller image for RAW (embedded JPEG) → need scaling
         ref_w = photo.width or img.width
         ref_h = photo.height or img.height
+        # Rows indexed before get_image_dimensions() learned EXIF (Feb 5-8 and Mar 18-19 2026, ~3.4k JPEGs from
+        # NAS_sorted / Google Photos) still hold the pre-rotation size, while the bbox is in the rotated frame the
+        # detector saw - the crop then lands on an elbow, not the face. The loaded image went through the same
+        # exif_transpose + UserRotation as detection, so when its orientation disagrees with the stored one the
+        # stored pair is swapped. RAW is left out: its fast preview is an embedded JPEG and needs the scaling.
+        # Do NOT run /admin/fix-dimensions for this: it swaps every EXIF-rotated photo, the correct HEICs too.
+        if (os.path.splitext(file_path)[1].lower() not in RAW_EXTENSIONS
+                and ref_w != ref_h and img.width != img.height
+                and (ref_w > ref_h) != (img.width > img.height)):
+            ref_w, ref_h = ref_h, ref_w
         scale_x = img.width / ref_w if ref_w else 1
         scale_y = img.height / ref_h if ref_h else 1
 
