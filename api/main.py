@@ -502,6 +502,14 @@ def _consume_login_password(username: str, password: str):
         return None, "invalid"
 
 
+def _public_host() -> str:
+    """The site's public name for the login message. Not written in the code (the repo is public, 2026-12-15):
+    taken from the OAuth redirect URI the deployment already sets; a local one gives the plain title."""
+    from urllib.parse import urlparse
+    host = urlparse(os.getenv("GOOGLE_OAUTH_REDIRECT_URI", "")).hostname or ""
+    return host if host and host not in ("localhost", "127.0.0.1") else "Семейные фото"
+
+
 async def _send_telegram_password(telegram_id: int, username: str, password: str) -> bool:
     bot_token = os.getenv("BOT_TOKEN", "").strip()
     if not bot_token:
@@ -509,7 +517,7 @@ async def _send_telegram_password(telegram_id: int, username: str, password: str
         return False
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     text_message = (
-        "Вход в photo.shunkov.org\n\n"
+        f"Вход в {_public_host()}\n\n"
         f"Логин: {username}\n"
         f"Пароль: {password}\n\n"
         f"Пароль действует {LOGIN_PASSWORD_TTL_MINUTES} минут."
@@ -9101,8 +9109,8 @@ ACTION TYPES (use only these):
 
 2. set_persons — filter by person(s). Match names case-insensitively. Use person_ids from the list above.
    {{"type": "set_persons", "person_ids": [int], "mode": "and"|"or"}}
-   - Use "and" when the user wants photos with ALL listed persons TOGETHER on the same photo (e.g. "Sasha with grandma", "Sasha and Alex together")
-   - Use "or" when the user wants photos of ANY of the listed persons (e.g. "photos of Sasha or Alex", "show me the kids")
+   - Use "and" when the user wants photos with ALL listed persons TOGETHER on the same photo (e.g. "Masha with grandma", "Masha and Ivan together")
+   - Use "or" when the user wants photos of ANY of the listed persons (e.g. "photos of Masha or Ivan", "show me the kids")
    - Default: "and" for 2+ persons (most natural interpretation), "or" for single person
 
 3. set_date_range — filter by date. Use YYYY-MM-DD format.

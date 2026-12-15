@@ -285,7 +285,7 @@
     </div>
     <div class="logo-text">
       <span class="logo-name">Семейные фото</span>
-      <span class="logo-sub">photo.shunkov.org</span>
+      <span class="logo-sub" id="logoSub"></span>
     </div>
   </div>
 
@@ -351,6 +351,8 @@
 </div>
 
 <script>
+  // the site's name is the address it is opened at - no domain in the public code (2026-12-15)
+  document.getElementById('logoSub').textContent = location.hostname;
   const params   = new URLSearchParams(location.search);
   const nextUrl  = sanitizeNext(params.get('next'));
   const reason   = params.get('reason');

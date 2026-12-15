@@ -2224,7 +2224,7 @@ Removed dead code from `models/data_models.py`: unused `UUID`/`uuid` imports; du
 - **API**: `GET /google/status`, `POST /google/disconnect`, `GET /google/auth/callback`, `POST /albums/{id}/export/google`, `GET /albums/{id}/export/google/status`, `POST /albums/{id}/export/google/stop`.
 - **Progress state is per user** (`dict[user_id]`), unlike the single global `_state` the indexers use — several users may export at once.
 - **UI**: "Экспорт в Google Фото" in the album settings menu + a floating progress panel with a link to the created Google album; admin page shows the linked account with an "Отвязать" button.
-- **Config**: `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_OAUTH_REDIRECT_URI` in `.env` (app identity, not user data) and passed through `docker-compose.yml`. Redirect URI registered in Google Cloud: `https://photo.shunkov.org/google/auth/callback` (+ localhost for debugging). Note Google rejects private IPs (192.168.x.x) as redirect URIs — hence the tunnel domain, with `return_url` bouncing the user back to wherever they started.
+- **Config**: `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_OAUTH_REDIRECT_URI` in `.env` (app identity, not user data) and passed through `docker-compose.yml`. Redirect URI registered in Google Cloud: `https://<the tunnel domain>/google/auth/callback` (the real one is in the private `.env`) (+ localhost for debugging). Note Google rejects private IPs (192.168.x.x) as redirect URIs — hence the tunnel domain, with `return_url` bouncing the user back to wherever they started.
 
 ### GPU Auto-Detect at Boot — up.sh + systemd (Jul 23, 2026)
 
