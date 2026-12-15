@@ -633,7 +633,7 @@ Available at `http://localhost:8000/map.html` when API is running.
   - CLIP text search via `/ai/clip-prompt` optimization
   - Person mode support: AND (all together) / OR (any of)
   - Conversation history for follow-up queries
-  - Example chips: "Покажи Сашу в Камбодже", "Фото за лето 2024", "Только RAW"
+  - Example chips: "Покажи Ивана в Камбодже", "Фото за лето 2024", "Только RAW"
 - **Tag filter** — 3-state dropdown (include/exclude) synced with map clusters and results page
   - Tag filter state passed to results.html via URL params
   - Admin sees hidden photos (include_hidden) on map
@@ -1295,7 +1295,7 @@ docker run --rm --gpus all pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime \
 
 ### AI Assistant — Gemini Smart Search (Feb 17, 2026)
 - **Gemini LLM integration** — natural language photo search via structured commands
-  - User describes what they want in free text (e.g. "найди Сашу в Камбодже" or "закат на пляже")
+  - User describes what they want in free text (e.g. "найди Ивана в Камбодже" or "закат на пляже")
   - Gemini interprets query and returns JSON with structured actions
   - Actions executed client-side: set_bounds, set_persons, set_date_range, set_formats, clear_filters, text_search
   - No `eval()` — only whitelisted action types applied via JSON interpretation
@@ -1872,15 +1872,15 @@ Removed dead code from `models/data_models.py`: unused `UUID`/`uuid` imports; du
   - Person names replaced with visual descriptions ("a person", "a woman", "a child")
 - **Named places — two-level geographic precision**:
   - Level A: City / Country / Region (e.g. "Камбоджа", "Бельско-Бяла") → `set_bounds` ONLY. GPS is sufficient
-  - Level B: Specific POI inside a town (e.g. "каменоломня в Козах", "Kamieniołom w Kozach") → `set_bounds` + `text_search` with SHORT visual clip_prompt (2-4 words like "rocky stone quarry pit")
+  - Level B: Specific POI inside a town (e.g. "каменоломня Либан в Кракове", "Kamieniołom Liban") → `set_bounds` + `text_search` with SHORT visual clip_prompt (2-4 words like "rocky stone quarry pit")
   - Multilingual support: place names in Russian, Polish, English recognized the same way
-  - Examples: "фото из Камбоджи" → bounds only; "озеро в Козах" → bounds + "lake water shore"
+  - Examples: "фото из Камбоджи" → bounds only; "озеро в Кракове" → bounds + "lake water shore"
 - **Frontend fix** ([index.html](api/static/index.html)):
   - `applySearchAIActions()` now calls `filterSearch()` when AI returns only filters (no text_search)
   - Previously called `search()` with empty query which failed
 
 ### Geocode API Integration into AI Assistant (Mar 3, 2026)
-- **Problem**: Gemini geocodes place names approximately (e.g. ~49.83, 19.15 for Kozy); Nominatim gives precise coordinates (49.8307, 19.1626 for "Kamieniołom w Kozach")
+- **Problem**: Gemini geocodes place names approximately (e.g. the town's centre for a quarry inside it); Nominatim gives the precise point of the POI
 - **Solution**: post-process AI `set_bounds` actions with actual geocode API call for precise coordinates
 - **New helper**: `_geocode_place(query)` in `api/main.py`
   - Extracted from `geocode_location()` endpoint (Nominatim + Gemini fallback logic)
@@ -2137,7 +2137,7 @@ Removed dead code from `models/data_models.py`: unused `UUID`/`uuid` imports; du
   - Union-Find groups linked units into super-groups
   - Orient persons within units so co-parents face each other (leftU: co-parent rightmost, rightU: co-parent leftmost)
   - Super-groups placed adjacently with `CO_PARENT_GAP = H_GAP/2`
-  - Result: `[Лёша, Света] | [Саша, Таня]` — co-parents adjacent, no interlopers
+  - Result: `[Олег, Соня] | [Иван, Ольга]` — co-parents adjacent, no interlopers
 - **Legend drawer** — collapsible left-side panel:
   - Hidden by default, toggle via ☰ button (vertically centered)
   - Slides out with CSS transition (0.25s ease)

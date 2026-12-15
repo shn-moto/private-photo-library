@@ -314,7 +314,7 @@ async def search_by_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         # Fall back to the raw query only when the AI produced nothing usable at all.
         # With filters set and no text_search the search is filter-only by design:
-        # feeding the raw phrase to CLIP here ("Aelita and Avrora best friends") would
+        # feeding the raw phrase to CLIP here ("Masha and Liza best friends") would
         # intersect an AND person filter with an unrelated CLIP hit list and return nothing.
         if not search_request["query"] and not ai_filters_applied:
             search_request["query"] = query

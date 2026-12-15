@@ -1881,7 +1881,7 @@
             const inp = document.getElementById('aiInput');
             inp && inp.focus();
             if (aiHistory.length === 0) {
-                addAIMsg('assistant', 'Привет! Опишите что ищете, например «покажи Сашу в Камбодже» или «фото за лето 2024».');
+                addAIMsg('assistant', 'Привет! Опишите что ищете, например «покажи Ивана в Камбодже» или «фото за лето 2024».');
             }
         }
 
@@ -2214,14 +2214,14 @@
             <div class="ai-examples">
                 <div class="ai-examples-label">Примеры:</div>
                 <div class="ai-chips">
-                    <span class="ai-chip" onclick="aiExample(this.textContent)">Покажи Сашу в Камбодже</span>
+                    <span class="ai-chip" onclick="aiExample(this.textContent)">Покажи Ивана в Камбодже</span>
                     <span class="ai-chip" onclick="aiExample(this.textContent)">Фото за лето 2024</span>
                     <span class="ai-chip" onclick="aiExample(this.textContent)">Только RAW</span>
                     <span class="ai-chip" onclick="aiExample(this.textContent)">Сбросить фильтры</span>
                 </div>
             </div>
             <div class="ai-input-area">
-                <textarea class="ai-input" id="aiInput" placeholder="Например: найди фото Саши в Камбодже" rows="1"></textarea>
+                <textarea class="ai-input" id="aiInput" placeholder="Например: найди фото Ивана в Камбодже" rows="1"></textarea>
                 <button class="ai-send" id="aiSend" onclick="sendAIMessage()">Отправить</button>
             </div>
         </div>

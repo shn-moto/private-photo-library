@@ -6681,7 +6681,7 @@ async def search_person_with_clip(request: PersonClipSearchRequest):
     Комбинированный поиск: найти фотографии с конкретным человеком,
     соответствующие текстовому описанию.
 
-    Пример: {"person_id": 5, "query": "в горах"} - найти фото Тани в горах
+    Пример: {"person_id": 5, "query": "в горах"} - найти фото Ольги в горах
     """
     if not HAS_FACE_DETECTOR or not person_service:
         raise HTTPException(status_code=503, detail="Person service не доступен")
@@ -7499,7 +7499,7 @@ async def geocode_location(request: GeocodeRequest):
     """
     Парсинг координат или геокодирование через Nominatim/Gemini.
     Поддерживает форматы:
-    - Десятичные: 49.813887, 19.092332
+    - Десятичные: 50.061947, 19.936856
     - DMS: 49°48'36.0"N 19°03'39.9"E
     - Google Maps URL (с координатами)
     - Текстовый адрес/место → Nominatim (OSM) → Gemini fallback
@@ -7510,7 +7510,7 @@ async def geocode_location(request: GeocodeRequest):
     if not query:
         raise HTTPException(status_code=400, detail="Пустой запрос")
 
-    # --- 1. Try decimal: "49.813887, 19.092332" or "49.813887 19.092332" ---
+    # --- 1. Try decimal: "50.061947, 19.936856" or "50.061947 19.936856" ---
     decimal_match = re.match(
         r'^([+-]?\d+\.?\d*)\s*[,;\s]\s*([+-]?\d+\.?\d*)$', query
     )
@@ -8691,14 +8691,14 @@ OPTIMIZATION RULES:
 8. Remove place names (city, country) — CLIP cannot match geography. Keep only visual aspects.
 
 EXAMPLES:
-"фото Саши на фоне храма в Камбодже" → "person standing near ancient stone temple ruins in tropical forest"
+"фото Ивана на фоне храма в Камбодже" → "person standing near ancient stone temple ruins in tropical forest"
 "дети играют на пляже" → "children playing on sandy beach near ocean waves"
 "закат в горах" → "dramatic sunset over mountain peaks with orange sky"
 "бабушка с внуками на даче" → "elderly woman with children in garden near wooden house"
 "красивый вид с балкона отеля" → "scenic view from hotel balcony overlooking city or sea"
 "еда в ресторане" → "food plates on restaurant table"
 "котик спит на диване" → "cat sleeping on sofa"
-"каменоломня в Козах" → "abandoned stone quarry with steep rocky cliff walls and gravel ground"
+"каменоломня Либан в Кракове" → "abandoned stone quarry with steep rocky cliff walls and gravel ground"
 "водопад" → "waterfall with cascading water over wet mossy rocks"
 "рынок в Азии" → "crowded outdoor market with colorful stalls and tropical fruits"
 
@@ -9104,7 +9104,7 @@ ACTION TYPES (use only these):
 1. set_bounds — move/zoom the map to a location. Provide approximate GPS bounds + geocode_query for precise server-side geocoding.
    {{"type": "set_bounds", "min_lat": float, "max_lat": float, "min_lon": float, "max_lon": float, "geocode_query": "place name"}}
    - geocode_query: REQUIRED when bounds are based on a place name. Use the most geographically specific form (original language OK).
-     Examples: "Kamieniołom w Kozach", "Камбоджа", "Bielsko-Biała", "каменоломня в Козах"
+     Examples: "Kamieniołom Liban", "Камбоджа", "Gdańsk", "каменоломня Либан в Кракове"
    - Your coordinates serve as fallback; the system refines them with Nominatim/OSM geocoding.
 
 2. set_persons — filter by person(s). Match names case-insensitively. Use person_ids from the list above.
@@ -9139,7 +9139,7 @@ ACTION TYPES (use only these):
      never the venue around it. When in doubt for a vehicle/gadget/equipment name it is the
      object — do not add set_bounds and do not describe the event scenery.
    - For PLACES: describe their VISUAL APPEARANCE, not their name or function:
-     BAD: "quarry in Kozy" or "person in quarry with stone extraction equipment"
+     BAD: "quarry in Kraków" or "person in quarry with stone extraction equipment"
      GOOD: "large open pit with layered limestone rock walls and gravel" or "abandoned stone quarry with cliff faces"
      BAD: "Eiffel Tower in Paris"
      GOOD: "tall iron lattice tower against blue sky"
@@ -9154,7 +9154,7 @@ RULES:
 - In clip_prompt, replace person names with visual descriptions: "a person", "a man", "a woman", "a child".
 - GEOGRAPHIC PLACES — two levels of precision:
   A) CITY / COUNTRY / REGION (e.g. "Камбоджа", "Бельско-Бяла", "Thailand") → set_bounds ONLY. GPS is sufficient.
-  B) SPECIFIC POI inside a town (e.g. "каменоломня в Козах", "Kamieniołom w Kozach", "озеро в Козах", "park Konstytucji") → set_bounds (tight, for the town) + text_search with SHORT visual clip_prompt (2–4 words describing what the place LOOKS like).
+  B) SPECIFIC POI inside a town (e.g. "каменоломня Либан в Кракове", "Kamieniołom Liban", "озеро в Кракове", "park Konstytucji") → set_bounds (tight, for the town) + text_search with SHORT visual clip_prompt (2–4 words describing what the place LOOKS like).
      The clip_prompt must describe the VISUAL APPEARANCE of the place type, NOT the name.
      Examples of good SHORT clip_prompts:
        quarry/каменоломня/Kamieniołom → "rocky stone quarry pit"
@@ -9166,13 +9166,13 @@ RULES:
   Examples:
     "фото из Камбоджи" → set_bounds ONLY (country = level A)
     "фото в Бельско-Бяла" → set_bounds ONLY (city = level A)
-    "фото Аэлиты в Kamieniołom w Kozach" → set_bounds(Kozy) + set_persons + text_search("rocky stone quarry pit") (specific POI = level B)
-    "фото Аэлиты в каменоломне в Козах" → set_bounds(Kozy) + set_persons + text_search("rocky stone quarry pit") (specific POI = level B)
-    "озеро в Козах" → set_bounds(Kozy) + text_search("lake water shore") (specific POI = level B)
+    "фото Маши в Kamieniołom Liban" → set_bounds(Kraków) + set_persons + text_search("rocky stone quarry pit") (specific POI = level B)
+    "фото Маши в каменоломне Либан в Кракове" → set_bounds(Kraków) + set_persons + text_search("rocky stone quarry pit") (specific POI = level B)
+    "озеро в Кракове" → set_bounds(Kraków) + text_search("lake water shore") (specific POI = level B)
     "закат на пляже" → text_search ONLY (no specific place)
-    "Аэлита купается в озере в Козах" → set_bounds + set_persons + text_search("person swimming in lake")
+    "Маша купается в озере в Кракове" → set_bounds + set_persons + text_search("person swimming in lake")
     "рыжий кот в Бельско-Бяла" → set_bounds + text_search("orange cat")
-- NEVER put place NAMES in clip_prompt. Only VISUAL APPEARANCE of the place type. "rocky stone quarry pit" — YES. "quarry in Kozy" — NO.
+- NEVER put place NAMES in clip_prompt. Only VISUAL APPEARANCE of the place type. "rocky stone quarry pit" — YES. "quarry in Kraków" — NO.
 - For locations, use your geographic knowledge for accurate GPS bounding boxes.
 - If a person name is not found in the list, return empty person_ids and explain in message.
 - Be concise but friendly in your messages (Russian language preferred).
@@ -9182,14 +9182,14 @@ RULES:
 
 EXAMPLES:
 
-User: "найди Сашу в Камбодже"
-{{"actions": [{{"type": "set_bounds", "min_lat": 10.0, "max_lat": 14.7, "min_lon": 102.3, "max_lon": 107.6, "geocode_query": "Камбоджа"}}, {{"type": "set_persons", "person_ids": [5], "mode": "or"}}], "message": "Показываю фото Саши в Камбодже"}}
+User: "найди Ивана в Камбодже"
+{{"actions": [{{"type": "set_bounds", "min_lat": 10.0, "max_lat": 14.7, "min_lon": 102.3, "max_lon": 107.6, "geocode_query": "Камбоджа"}}, {{"type": "set_persons", "person_ids": [5], "mode": "or"}}], "message": "Показываю фото Ивана в Камбодже"}}
 
-User: "фото Аэлиты в Kamieniołom w Kozach"
-{{"actions": [{{"type": "set_bounds", "min_lat": 49.82, "max_lat": 49.86, "min_lon": 19.15, "max_lon": 19.22, "geocode_query": "Kamieniołom w Kozach"}}, {{"type": "set_persons", "person_ids": [3], "mode": "or"}}, {{"type": "text_search", "query": "каменоломня", "clip_prompt": "rocky stone quarry pit"}}], "message": "Показываю фото Аэлиты в каменоломне в Козах"}}
+User: "фото Маши в Kamieniołom Liban"
+{{"actions": [{{"type": "set_bounds", "min_lat": 50.03, "max_lat": 50.05, "min_lon": 19.94, "max_lon": 19.97, "geocode_query": "Kamieniołom Liban"}}, {{"type": "set_persons", "person_ids": [3], "mode": "or"}}, {{"type": "text_search", "query": "каменоломня", "clip_prompt": "rocky stone quarry pit"}}], "message": "Показываю фото Маши в каменоломне Либан в Кракове"}}
 
-User: "покажи Аэлиту с бабушкой Лидой"
-{{"actions": [{{"type": "set_persons", "person_ids": [3, 7], "mode": "and"}}], "message": "Показываю фото где Аэлита и бабушка Лида вместе"}}
+User: "покажи Машу с бабушкой Ниной"
+{{"actions": [{{"type": "set_persons", "person_ids": [3, 7], "mode": "and"}}], "message": "Показываю фото где Маша и бабушка Нина вместе"}}
 
 User: "покажи фото детей"
 {{"actions": [{{"type": "set_persons", "person_ids": [3, 4], "mode": "or"}}], "message": "Показываю фото любого из детей"}}
@@ -9200,8 +9200,8 @@ User: "фото за лето 2024"
 User: "только RAW файлы"
 {{"actions": [{{"type": "set_formats", "formats": ["nef", "cr2", "arw", "dng", "raf", "orf", "rw2"]}}], "message": "Показываю только RAW файлы"}}
 
-User: "фото Саши в Камбодже в синей рубашке на фоне храма"
-{{"actions": [{{"type": "set_bounds", "min_lat": 10.0, "max_lat": 14.7, "min_lon": 102.3, "max_lon": 107.6, "geocode_query": "Камбоджа"}}, {{"type": "set_persons", "person_ids": [5], "mode": "or"}}, {{"type": "text_search", "query": "человек в синей рубашке на фоне храма", "clip_prompt": "person in blue shirt standing near ancient stone temple ruins in tropical forest"}}], "message": "Ищу фото Саши в синей рубашке у храма в Камбодже"}}
+User: "фото Ивана в Камбодже в синей рубашке на фоне храма"
+{{"actions": [{{"type": "set_bounds", "min_lat": 10.0, "max_lat": 14.7, "min_lon": 102.3, "max_lon": 107.6, "geocode_query": "Камбоджа"}}, {{"type": "set_persons", "person_ids": [5], "mode": "or"}}, {{"type": "text_search", "query": "человек в синей рубашке на фоне храма", "clip_prompt": "person in blue shirt standing near ancient stone temple ruins in tropical forest"}}], "message": "Ищу фото Ивана в синей рубашке у храма в Камбодже"}}
 
 User: "закат на пляже"
 {{"actions": [{{"type": "text_search", "query": "закат на пляже", "clip_prompt": "dramatic sunset over sandy ocean beach with warm orange sky"}}], "message": "Ищу фото заката на пляже"}}
@@ -9318,7 +9318,7 @@ ACTION TYPES (use only these):
      never the venue around it. When in doubt for a vehicle/gadget/equipment name it is the
      object — do not add set_bounds and do not describe the event scenery.
    - For PLACES: describe their VISUAL APPEARANCE, not their name or function:
-     BAD: "quarry in Kozy" or "person in quarry with stone extraction equipment"
+     BAD: "quarry in Kraków" or "person in quarry with stone extraction equipment"
      GOOD: "large open pit with layered limestone rock walls and gravel" or "abandoned stone quarry with cliff faces"
      BAD: "Eiffel Tower in Paris"
      GOOD: "tall iron lattice tower against blue sky"
@@ -9328,12 +9328,12 @@ ACTION TYPES (use only these):
 2. set_bounds — limit search to a geographic area. Provide approximate GPS bounds + geocode_query for precise server-side geocoding.
    {{"type": "set_bounds", "min_lat": float, "max_lat": float, "min_lon": float, "max_lon": float, "geocode_query": "place name"}}
    - geocode_query: REQUIRED when bounds are based on a place name. Use the most geographically specific form (original language OK).
-     Examples: "Kamieniołom w Kozach", "Камбоджа", "Bielsko-Biała", "каменоломня в Козах"
+     Examples: "Kamieniołom Liban", "Камбоджа", "Gdańsk", "каменоломня Либан в Кракове"
    - Your coordinates serve as fallback; the system refines them with Nominatim/OSM geocoding.
    - IMPORTANT: When the user mentions a city, country, region, or any geographic location, ALWAYS include set_bounds action.
    - Use approximate bounding box for the place (city: ~0.1-0.3 degrees, country: wider).
    - Examples:
-     - "Бельско-Бяла" → min_lat: 49.78, max_lat: 49.88, min_lon: 19.00, max_lon: 19.10
+     - "Гданьск" → min_lat: 54.27, max_lat: 54.45, min_lon: 18.43, max_lon: 18.95
      - "Крым" → min_lat: 44.3, max_lat: 46.2, min_lon: 32.5, max_lon: 36.7
      - "Таиланд" → min_lat: 5.6, max_lat: 20.5, min_lon: 97.3, max_lon: 105.7
 
@@ -9363,7 +9363,7 @@ RULES:
 - In clip_prompt, replace person names with visual descriptions: "a person", "a man", "a woman", "a child".
 - GEOGRAPHIC PLACES — two levels of precision:
   A) CITY / COUNTRY / REGION (e.g. "Камбоджа", "Бельско-Бяла", "Thailand") → set_bounds ONLY. GPS is sufficient.
-  B) SPECIFIC POI inside a town (e.g. "каменоломня в Козах", "Kamieniołom w Kozach", "озеро в Козах", "park Konstytucji") → set_bounds (tight, for the town) + text_search with SHORT visual clip_prompt (2–4 words describing what the place LOOKS like).
+  B) SPECIFIC POI inside a town (e.g. "каменоломня Либан в Кракове", "Kamieniołom Liban", "озеро в Кракове", "park Konstytucji") → set_bounds (tight, for the town) + text_search with SHORT visual clip_prompt (2–4 words describing what the place LOOKS like).
      The clip_prompt must describe the VISUAL APPEARANCE of the place type, NOT the name.
      Examples of good SHORT clip_prompts:
        quarry/каменоломня/Kamieniołom → "rocky stone quarry pit"
@@ -9375,13 +9375,13 @@ RULES:
   Examples:
     "фото из Камбоджи" → set_bounds ONLY (country = level A)
     "фото в Бельско-Бяла" → set_bounds ONLY (city = level A)
-    "фото Аэлиты в Kamieniołom w Kozach" → set_bounds(Kozy) + set_persons + text_search("rocky stone quarry pit") (specific POI = level B)
-    "фото Аэлиты в каменоломне в Козах" → set_bounds(Kozy) + set_persons + text_search("rocky stone quarry pit") (specific POI = level B)
-    "озеро в Козах" → set_bounds(Kozy) + text_search("lake water shore") (specific POI = level B)
+    "фото Маши в Kamieniołom Liban" → set_bounds(Kraków) + set_persons + text_search("rocky stone quarry pit") (specific POI = level B)
+    "фото Маши в каменоломне Либан в Кракове" → set_bounds(Kraków) + set_persons + text_search("rocky stone quarry pit") (specific POI = level B)
+    "озеро в Кракове" → set_bounds(Kraków) + text_search("lake water shore") (specific POI = level B)
     "закат на пляже" → text_search ONLY (no specific place)
-    "Аэлита купается в озере в Козах" → set_bounds + set_persons + text_search("person swimming in lake")
+    "Маша купается в озере в Кракове" → set_bounds + set_persons + text_search("person swimming in lake")
     "рыжий кот в Бельско-Бяла" → set_bounds + text_search("orange cat")
-- NEVER put place NAMES in clip_prompt. Only VISUAL APPEARANCE of the place type. "rocky stone quarry pit" — YES. "quarry in Kozy" — NO.
+- NEVER put place NAMES in clip_prompt. Only VISUAL APPEARANCE of the place type. "rocky stone quarry pit" — YES. "quarry in Kraków" — NO.
 - If a person name is not found in the list, return empty person_ids and explain in message.
 - If a tag name is not found in the list, explain in message and skip the tag filter.
 - Be concise but friendly in your messages (Russian language preferred).
@@ -9396,8 +9396,8 @@ RULES:
 
 EXAMPLES:
 
-User: "найди Сашу в синей рубашке на фоне храма"
-{{"actions": [{{"type": "set_persons", "person_ids": [5], "mode": "or"}}, {{"type": "text_search", "query": "человек в синей рубашке на фоне храма", "clip_prompt": "person in blue shirt standing near ancient stone temple ruins in tropical forest"}}], "message": "Ищу фото Саши в синей рубашке у храма"}}
+User: "найди Ивана в синей рубашке на фоне храма"
+{{"actions": [{{"type": "set_persons", "person_ids": [5], "mode": "or"}}, {{"type": "text_search", "query": "человек в синей рубашке на фоне храма", "clip_prompt": "person in blue shirt standing near ancient stone temple ruins in tropical forest"}}], "message": "Ищу фото Ивана в синей рубашке у храма"}}
 
 User: "закат на пляже"
 {{"actions": [{{"type": "text_search", "query": "закат на пляже", "clip_prompt": "dramatic sunset over sandy ocean beach with warm orange sky"}}], "message": "Ищу фото заката на пляже"}}
@@ -9406,7 +9406,7 @@ User: "мотоцикл KTM Erzbergrodeo"  (a bike model, NOT the Austrian race 
 {{"actions": [{{"type": "text_search", "query": "мотоцикл KTM", "clip_prompt": "orange KTM enduro motorcycle with orange and white bodywork"}}], "message": "Ищу фото мотоцикла KTM. Учти: CLIP различает технику только по виду, конкретную спецверсию он не отличит от других оранжевых эндуро."}}
 
 User: "рыжий кот в Бельско-Бяла"
-{{"actions": [{{"type": "set_bounds", "min_lat": 49.78, "max_lat": 49.88, "min_lon": 19.00, "max_lon": 19.10, "geocode_query": "Bielsko-Biała"}}, {{"type": "text_search", "query": "рыжий кот", "clip_prompt": "orange ginger cat"}}], "message": "Ищу фото рыжего кота в районе Бельско-Бяла"}}
+{{"actions": [{{"type": "set_bounds", "min_lat": 54.27, "max_lat": 54.45, "min_lon": 18.43, "max_lon": 18.95, "geocode_query": "Gdańsk"}}, {{"type": "text_search", "query": "рыжий кот", "clip_prompt": "orange ginger cat"}}], "message": "Ищу фото рыжего кота в районе Бельско-Бяла"}}
 
 User: "покажи фото детей"
 {{"actions": [{{"type": "set_persons", "person_ids": [3, 4], "mode": "or"}}], "message": "Показываю фото любого из детей"}}
@@ -9414,17 +9414,17 @@ User: "покажи фото детей"
 User: "фото за лето 2024"
 {{"actions": [{{"type": "set_date_range", "date_from": "2024-06-01", "date_to": "2024-08-31"}}], "message": "Фильтрую фото за лето 2024 (июнь-август)"}}
 
-User: "день рождения Аэлиты 2022"
-{{"actions": [{{"type": "set_persons", "person_ids": [3], "mode": "or"}}, {{"type": "set_date_range", "date_from": "2022-01-01", "date_to": "2022-12-31"}}, {{"type": "text_search", "query": "день рождения торт праздник", "clip_prompt": "birthday celebration with cake candles and party decorations"}}], "message": "Ищу фото дня рождения Аэлиты в 2022 году"}}
+User: "день рождения Маши 2022"
+{{"actions": [{{"type": "set_persons", "person_ids": [3], "mode": "or"}}, {{"type": "set_date_range", "date_from": "2022-01-01", "date_to": "2022-12-31"}}, {{"type": "text_search", "query": "день рождения торт праздник", "clip_prompt": "birthday celebration with cake candles and party decorations"}}], "message": "Ищу фото дня рождения Маши в 2022 году"}}
 
 User: "фото из Камбоджи"
 {{"actions": [{{"type": "set_bounds", "min_lat": 10.0, "max_lat": 14.7, "min_lon": 102.3, "max_lon": 107.6, "geocode_query": "Камбоджа"}}], "message": "Показываю фото из Камбоджи"}}
 
-User: "фото Аэлиты в каменоломне в Козах"
-{{"actions": [{{"type": "set_bounds", "min_lat": 49.82, "max_lat": 49.86, "min_lon": 19.15, "max_lon": 19.22, "geocode_query": "каменоломня в Козах"}}, {{"type": "set_persons", "person_ids": [3], "mode": "or"}}, {{"type": "text_search", "query": "каменоломня", "clip_prompt": "rocky stone quarry pit"}}], "message": "Показываю фото Аэлиты в каменоломне в Козах"}}
+User: "фото Маши в каменоломне Либан в Кракове"
+{{"actions": [{{"type": "set_bounds", "min_lat": 50.03, "max_lat": 50.05, "min_lon": 19.94, "max_lon": 19.97, "geocode_query": "каменоломня Либан в Кракове"}}, {{"type": "set_persons", "person_ids": [3], "mode": "or"}}, {{"type": "text_search", "query": "каменоломня", "clip_prompt": "rocky stone quarry pit"}}], "message": "Показываю фото Маши в каменоломне Либан в Кракове"}}
 
-User: "фото Аэлиты в Kamieniołom w Kozach"
-{{"actions": [{{"type": "set_bounds", "min_lat": 49.82, "max_lat": 49.86, "min_lon": 19.15, "max_lon": 19.22, "geocode_query": "Kamieniołom w Kozach"}}, {{"type": "set_persons", "person_ids": [3], "mode": "or"}}, {{"type": "text_search", "query": "каменоломня", "clip_prompt": "rocky stone quarry pit"}}], "message": "Ищу фото Аэлиты в каменоломне в Козах"}}
+User: "фото Маши в Kamieniołom Liban"
+{{"actions": [{{"type": "set_bounds", "min_lat": 50.03, "max_lat": 50.05, "min_lon": 19.94, "max_lon": 19.97, "geocode_query": "Kamieniołom Liban"}}, {{"type": "set_persons", "person_ids": [3], "mode": "or"}}, {{"type": "text_search", "query": "каменоломня", "clip_prompt": "rocky stone quarry pit"}}], "message": "Ищу фото Маши в каменоломне Либан в Кракове"}}
 
 User: "только RAW файлы"
 {{"actions": [{{"type": "set_formats", "formats": ["nef", "cr2", "arw", "dng", "raf", "orf", "rw2"]}}], "message": "Показываю только RAW файлы"}}

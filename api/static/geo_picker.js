@@ -2,7 +2,7 @@
  * GeoPicker — reusable modal for assigning GPS coordinates to selected photos.
  *
  * Accepts coordinates in multiple formats:
- *   - Decimal: 49.813887, 19.092332
+ *   - Decimal: 50.061947, 19.936856
  *   - DMS:     49°48'36.0"N 19°03'39.9"E
  *   - Google Maps URL with @lat,lon
  *   - Text address → geocoded via Gemini AI (/geo/geocode)
@@ -118,7 +118,7 @@
                     '<h3>\ud83d\udccd \u041d\u0430\u0437\u043d\u0430\u0447\u0438\u0442\u044c \u043a\u043e\u043e\u0440\u0434\u0438\u043d\u0430\u0442\u044b</h3>' +
                     '<div class="geo-picker-hint">' +
                         '\u0412\u0432\u0435\u0434\u0438\u0442\u0435 \u043a\u043e\u043e\u0440\u0434\u0438\u043d\u0430\u0442\u044b \u0438\u043b\u0438 \u0430\u0434\u0440\u0435\u0441. \u0424\u043e\u0440\u043c\u0430\u0442\u044b:<br>' +
-                        '<span>49.813887, 19.092332</span><br>' +
+                        '<span>50.061947, 19.936856</span><br>' +
                         '<span>49\u00b048\'36.0"N 19\u00b003\'39.9"E</span><br>' +
                         '<span>\u0438\u043b\u0438 \u0442\u0435\u043a\u0441\u0442\u043e\u0432\u044b\u0439 \u0430\u0434\u0440\u0435\u0441 (\u0433\u0435\u043e\u043a\u043e\u0434\u0438\u043d\u0433 \u0447\u0435\u0440\u0435\u0437 \u0418\u0418)</span>' +
                     '</div>' +
