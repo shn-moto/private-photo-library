@@ -89,3 +89,5 @@ scripts/process_book_cambodia_v3.py
 scripts/fix_book_formatting.py
 scripts/analyze_book.py
 docs/UI_User_Guide.pdf
+# Placeholders for unset extra disks (docker-compose.yml)
+/storage/

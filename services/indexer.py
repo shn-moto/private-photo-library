@@ -308,7 +308,12 @@ class IndexingService:
             {checked: количество проверено, missing: найдено потеряных, deleted: удалено}
         """
         session = self.db_manager.get_session()
-        stats = {'checked': 0, 'missing': 0, 'deleted': 0}
+        stats = {'checked': 0, 'missing': 0, 'deleted': 0, 'offline': 0}
+
+        from services.storage import is_under, offline_dirs
+        offline = offline_dirs()
+        if offline:
+            logger.warning(f"Offline storage, its records are kept: {offline}")
         
         try:
             from models.data_models import PhotoIndex
@@ -329,6 +334,12 @@ class IndexingService:
                     stats['checked'] += 1
                     
                     if not Path(photo.file_path).exists():
+                        # An unplugged disk is not a deletion: its records carry
+                        # faces, tags and albums that cannot be rebuilt.
+                        if is_under(photo.file_path, offline):
+                            stats['offline'] += 1
+                            continue
+
                         stats['missing'] += 1
                         to_delete.append(photo.image_id)
                         

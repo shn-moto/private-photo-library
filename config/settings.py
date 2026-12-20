@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     
     # Мониторинг файловой системы
     PHOTO_STORAGE_PATH: str = os.path.expanduser("~/Pictures")
+    # Extra disks, mounted as subfolders of PHOTO_STORAGE_PATH. A live one is never
+    # empty; an empty or unreadable one is treated as offline (see services/storage.py).
+    EXTRA_STORAGE_DIRS: list = ["/photos/SSD1", "/photos/SSD2"]
+    # Where the phones' Wi-Fi sync writes. Unset or offline -> <storage>/_WIFI_SYNC
+    WIFI_SYNC_DIR: Optional[str] = None
     MONITORING_INTERVAL: int = 30000  # секунды (500 минут)
     SUPPORTED_FORMATS: list = [".heic", ".heif", ".jpg", ".jpeg", ".png", ".nef", ".cr2", ".arw"]
     

@@ -10761,7 +10761,8 @@ async def upload_photo(
 ):
     """
     Upload a photo for a given user.
-    Saves to /photos/_WIFI_SYNC/{user_id}/{YYYY}/{MM}/{filename}
+    Saves to WIFI_SYNC_DIR/{user_id}/{YYYY}/{MM}/{filename}
+    (default /photos/_WIFI_SYNC, also the fallback while that disk is offline)
     Auto-creates directories. No auth required (LAN automation).
     Accepts multipart form (field 'file') or raw body.
     """
@@ -10891,32 +10892,17 @@ async def upload_photo(
         folder_dt = datetime.datetime.now()
         base_name = f"photo_{hashlib.sha1(data).hexdigest()[:16]}{ext}"
 
-    dest_dir = Path(settings.PHOTO_STORAGE_PATH) / "_WIFI_SYNC" / str(user_id) / str(folder_dt.year) / f"{folder_dt.month:02d}"
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_path = dest_dir / base_name
+    from services.storage import resolve_upload, wifi_sync_roots
+    subdir = Path(str(user_id)) / str(folder_dt.year) / f"{folder_dt.month:02d}"
 
-    # Deduplicate by content. If a file already exists at the deterministic
-    # path, compare bytes: identical → skip (no duplicate). Different photo
-    # sharing the same timestamp → append a short content hash.
-    is_duplicate = False
-    if dest_path.exists():
-        try:
-            existing = dest_path.read_bytes()
-        except Exception:
-            existing = None
-        if existing is not None and len(existing) == len(data) and \
-                hashlib.sha1(existing).digest() == hashlib.sha1(data).digest():
-            is_duplicate = True
-        else:
-            h = hashlib.sha1(data).hexdigest()[:8]
-            dest_path = dest_dir / f"{dest_path.stem}_{h}{ext}"
-            if dest_path.exists():
-                # Same bytes already stored under the hashed name → duplicate.
-                is_duplicate = True
+    # Deduplicate by content, on every disk the sync has ever written to: a
+    # photo re-sent after the sync moved to another disk is still a duplicate.
+    dest_path, is_duplicate = resolve_upload(wifi_sync_roots(), subdir, base_name, data)
 
     if is_duplicate:
         logger.info(f"Upload: duplicate skipped user_id={user_id} → {dest_path.name} ({len(data)} bytes)")
     else:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
         dest_path.write_bytes(data)
         logger.info(f"Upload: user_id={user_id} → {dest_path} ({len(data)} bytes)")
 

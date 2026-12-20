@@ -46,6 +46,7 @@ services:
       API_PORT: ${API_PORT}
       LOG_LEVEL: ${LOG_LEVEL}
       LOG_FILE: ${LOG_FILE}
+      WIFI_SYNC_DIR: ${WIFI_SYNC_DIR:-}
       TRASH_DIR: ${TRASH_DIR:-/.trash}
       DUPLICATES_DIR: ${DUPLICATES_DIR:-/.photo_duplicates}
       THUMB_CACHE_DIR: /.thumb_cache
@@ -61,6 +62,9 @@ services:
       BATCH_SIZE_CLIP: 16  # models auto-unloaded before indexing → only 1 CLIP model in VRAM → plenty of headroom
     volumes:
       - ${PHOTOS_HOST_PATH}:/photos
+      # Extra disks as subfolders of the library. Unset = an empty local folder.
+      - ${PHOTOS_SSD1_HOST_PATH:-./storage/ssd1}:/photos/SSD1
+      - ${PHOTOS_SSD2_HOST_PATH:-./storage/ssd2}:/photos/SSD2
       - ${PHOTOS_HOST_PATH}/../.trash:/.trash  # Корзина для удаленных вручную (вне /photos)
       - ${PHOTOS_HOST_PATH}/../.photo_duplicates:/.photo_duplicates  # Папка для дубликатов
       - ${PHOTOS_HOST_PATH}/../.thumb_cache:/.thumb_cache  # Кэш миниатюр
