@@ -15,6 +15,8 @@ from telegram.ext import (
 )
 
 logging.basicConfig(level=logging.INFO)
+# httpx logs every request URL at INFO, and Telegram URLs contain the bot token
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 API_URL = os.getenv("API_URL", "http://api:8000")
