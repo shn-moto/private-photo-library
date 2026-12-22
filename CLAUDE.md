@@ -2324,6 +2324,14 @@ Removed dead code from `models/data_models.py`: unused `UUID`/`uuid` imports; du
   - Cost: the first search after a pause waits for the load (seconds).
 - **`GET /admin/gpu/busy`** -> `{indexing, tasks, models_unloaded}`. Eva's gpu-arbiter (new_alisa `services/gpu-arbiter`) polls it: while photolib indexes, it stops Eva's GPU containers (`eva-router`), so indexing gets the whole GPU; after, it starts them again.
 
+### Gentle GPU mode for indexing (Dec 22, 2026)
+
+- **Problem**: indexing kept the GPU at 100 % (82 °C, fan 100 %; another card in the case blocks its airflow).
+- **`services/gpu_throttle.py`**: CLIP indexing runs in bursts of `GPU_BURST_SIZE` (2) images, then sleeps so that the GPU works about `GPU_DUTY_PCT` (30) % of the time. At `GPU_TEMP_LIMIT` (70 °C) it pauses until 5° cooler, at most 30 s per burst.
+- `.env`: `GPU_DUTY_PCT=100` = full speed, `GPU_TEMP_LIMIT=0` = no temperature pause; recreate `api` (and `cloudflared`) after a change.
+- Embeddings are the same as at full speed (min cosine 0.9999999 on 64 photos, bursts of 4 against 16).
+- **Faces run on the CPU at the moment**: `onnxruntime` and `onnxruntime-gpu` are both installed and no CUDA provider is available. `FaceEmbedder.on_gpu` tells the real device (a warning is logged); faces are throttled only when they are really on the GPU.
+
 ## Not Implemented
 
 - Video file indexing — detected and skipped

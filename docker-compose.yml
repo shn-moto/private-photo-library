@@ -59,6 +59,8 @@ services:
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       GOOGLE_OAUTH_REDIRECT_URI: ${GOOGLE_OAUTH_REDIRECT_URI:-http://localhost:8000/google/auth/callback}
       NVIDIA_VISIBLE_DEVICES: all
+      GPU_DUTY_PCT: ${GPU_DUTY_PCT:-30}      # gentle indexing: % of the time the GPU is busy, 100 = full speed
+      GPU_TEMP_LIMIT: ${GPU_TEMP_LIMIT:-70}  # °C, indexing pauses above it, 0 = off
       BATCH_SIZE_CLIP: 16  # models auto-unloaded before indexing → only 1 CLIP model in VRAM → plenty of headroom
     volumes:
       - ${PHOTOS_HOST_PATH}:/photos

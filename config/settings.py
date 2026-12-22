@@ -32,6 +32,11 @@ class Settings(BaseSettings):
     # 0 - не выгружать.
     MODEL_IDLE_UNLOAD_MIN: int = 10
 
+    # Gentle GPU mode while indexing (services/gpu_throttle.py).
+    GPU_DUTY_PCT: int = 30      # share of the time the GPU may be busy; 100 = full speed
+    GPU_BURST_SIZE: int = 2     # images per CLIP burst between the pauses
+    GPU_TEMP_LIMIT: int = 70    # °C: at this and above, pause until it cools down; 0 = off
+
     # InsightFace (face detection and embedding)
     FACE_MODEL: str = "buffalo_l"  # InsightFace model name
     FACE_DEVICE: str = "auto"  # "auto" = определить GPU автоматически, или "cuda"/"cpu"

@@ -1,10 +1,13 @@
 """CLIP эмбеддинги используя HuggingFace transformers"""
 
 import logging
+import time
 from typing import List, Union, Optional
 import numpy as np
 import torch
 from PIL import Image, ImageFile
+
+from services import gpu_throttle
 
 # Разрешить загрузку усечённых изображений (truncated HEIC/JPG/PNG)
 # PIL заполняет недостающие байты нулями — визуально разница незаметна
@@ -287,18 +290,27 @@ class CLIPEmbedder:
             batch_results = [None] * len(batch)
 
             if pil_images:
-                # GPU batch processing
-                inputs = self.processor(images=pil_images, return_tensors="pt", padding=True).to(self.device)
+                on_gpu = str(self.device).startswith("cuda")
+                burst = gpu_throttle.burst_size(len(pil_images)) if on_gpu else len(pil_images)
+                parts = []
+                for b in range(0, len(pil_images), burst):
+                    inputs = self.processor(images=pil_images[b:b + burst], return_tensors="pt", padding=True)
 
-                outputs = self.model.get_image_features(**inputs)
-                # transformers 5.0+ возвращает объект, извлекаем тензор
-                if hasattr(outputs, 'pooler_output'):
-                    image_features = outputs.pooler_output
-                else:
-                    image_features = outputs
-                image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+                    burst_start = time.perf_counter()
+                    outputs = self.model.get_image_features(**inputs.to(self.device))
+                    # transformers 5.0+ возвращает объект, извлекаем тензор
+                    if hasattr(outputs, 'pooler_output'):
+                        image_features = outputs.pooler_output
+                    else:
+                        image_features = outputs
+                    image_features = image_features / image_features.norm(dim=-1, keepdim=True)
 
-                embeddings = image_features.cpu().numpy().astype(np.float32)
+                    # .cpu() waits for the GPU, so the measured time is the real busy time
+                    parts.append(image_features.cpu().numpy().astype(np.float32))
+                    if on_gpu:
+                        gpu_throttle.rest(time.perf_counter() - burst_start)
+
+                embeddings = np.concatenate(parts)
 
                 for result_idx, original_idx in enumerate(valid_indices):
                     batch_results[original_idx] = embeddings[result_idx]

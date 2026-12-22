@@ -10,6 +10,8 @@ import time
 
 from loguru import logger
 
+from services import gpu_throttle
+
 # RAW file extensions that need special handling
 RAW_EXTENSIONS = {".nef", ".cr2", ".arw", ".dng", ".raf", ".orf", ".rw2"}
 
@@ -81,6 +83,12 @@ class FaceEmbedder:
         # det_thresh: internal InsightFace threshold (must be ≤ MIN_DET_SCORE)
         self.app = FaceAnalysis(name=self.MODEL_NAME, providers=self.providers)
         self.app.prepare(ctx_id=ctx_id, det_size=self.DET_SIZE, det_thresh=self.DET_THRESH)
+
+        # onnxruntime silently falls back to the CPU when it has no CUDA provider
+        session = getattr(self.app.det_model, "session", None)
+        self.on_gpu = session is not None and "CUDAExecutionProvider" in session.get_providers()
+        if device == "cuda" and not self.on_gpu:
+            logger.warning("InsightFace: CUDA is not available in onnxruntime, running on the CPU")
 
         logger.info(f"InsightFace model loaded. Detection size: {self.DET_SIZE}")
 
@@ -315,10 +323,13 @@ class FaceEmbedder:
 
             # Stage 2: Process loaded images in parallel
             logger.info(f"Detecting faces in {total} images with {gpu_workers} workers...")
+            detect_start = time.time()
             results = list(executor.map(
                 lambda im: self._process_single_image(im, min_det_score=min_det_score),
                 loaded_images
             ))
+        if self.on_gpu:
+            gpu_throttle.rest(time.time() - detect_start)
 
         failed = sum(1 for r in results if r is None)
         successful = sum(1 for r in results if r)
