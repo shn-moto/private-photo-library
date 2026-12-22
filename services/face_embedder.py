@@ -71,7 +71,13 @@ class FaceEmbedder:
 
         # Setup execution providers based on device
         if device == "cuda":
-            self.providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            # The CUDA 12 / cuDNN libraries come with PyTorch: load them before the first session
+            import onnxruntime
+            if hasattr(onnxruntime, "preload_dlls"):
+                onnxruntime.preload_dlls()
+            # kSameAsRequested: take only the VRAM needed (the default doubles the arena each time)
+            self.providers = [("CUDAExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"}),
+                              "CPUExecutionProvider"]
             ctx_id = 0
         else:
             self.providers = ["CPUExecutionProvider"]

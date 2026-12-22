@@ -32,6 +32,11 @@ COPY requirements.txt .
 RUN pip install --upgrade pip && \
     pip install -r requirements.txt
 
+# InsightFace on the GPU: insightface pulls in the CPU-only onnxruntime, which overwrites
+# onnxruntime-gpu; and newer onnxruntime-gpu needs CUDA 13, while this image has CUDA 12.4.
+RUN pip uninstall -y onnxruntime onnxruntime-gpu && \
+    pip install --no-deps onnxruntime-gpu==1.23.2
+
 # Копировать весь код проекта
 COPY . .
 

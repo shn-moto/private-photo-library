@@ -2330,7 +2330,7 @@ Removed dead code from `models/data_models.py`: unused `UUID`/`uuid` imports; du
 - **`services/gpu_throttle.py`**: CLIP indexing runs in bursts of `GPU_BURST_SIZE` (2) images, then sleeps so that the GPU works about `GPU_DUTY_PCT` (30) % of the time. At `GPU_TEMP_LIMIT` (70 °C) it pauses until 5° cooler, at most 30 s per burst.
 - `.env`: `GPU_DUTY_PCT=100` = full speed, `GPU_TEMP_LIMIT=0` = no temperature pause; recreate `api` (and `cloudflared`) after a change.
 - Embeddings are the same as at full speed (min cosine 0.9999999 on 64 photos, bursts of 4 against 16).
-- **Faces run on the CPU at the moment**: `onnxruntime` and `onnxruntime-gpu` are both installed and no CUDA provider is available. `FaceEmbedder.on_gpu` tells the real device (a warning is logged); faces are throttled only when they are really on the GPU.
+- **Faces on the GPU again**: `insightface` pulled in the CPU-only `onnxruntime` over `onnxruntime-gpu`, and 1.32 needs CUDA 13 (the image has 12.4), so faces silently ran on the CPU. The Dockerfile now removes both and installs `onnxruntime-gpu==1.23.2` (CUDA 12). On 48 photos: 11.9 img/s against 3.5 on the CPU, the same 39 faces. `FaceEmbedder.on_gpu` tells the real device (a warning is logged on a fallback); faces are throttled only on the GPU.
 
 ## Not Implemented
 
