@@ -177,7 +177,7 @@ import io
 POLL_INTERVAL = 2  # Seconds between status checks
 
 # All supported CLIP models (used by --all-models flag)
-CLIP_MODELS = ["SigLIP", "ViT-L/14", "ViT-B/16", "ViT-B/32"]
+CLIP_MODELS = ["Mistral", "SigLIP", "ViT-L/14", "ViT-B/16", "ViT-B/32"]
 
 
 def wait_for_indexing_complete(api_url: str, timeout: int = 3600) -> bool:

@@ -209,6 +209,7 @@ CREATE TABLE photo_index (
     clip_embedding_vit_b32 vector(512),    -- ViT-B/32 (openai/clip-vit-base-patch32)
     clip_embedding_vit_b16 vector(512),    -- ViT-B/16 (openai/clip-vit-base-patch16)
     clip_embedding_vit_l14 vector(768),    -- ViT-L/14 (openai/clip-vit-large-patch14)
+    clip_embedding_mistral vector(1024),   -- Mistral (mistralai/Mistral-Multimodal-Embed-1B), the search model
     clip_embedding_siglip vector(1152),    -- SigLIP (google/siglip-so400m-patch14-384)
 
     exif_data JSONB,
@@ -758,7 +759,8 @@ GEMINI_MODEL=gemini-3.5-flash    # deployment may override this in .env
 
 | Model | HuggingFace ID | Dim | Quality | Speed | Multilingual |
 |-------|---------------|-----|---------|-------|--------------|
-| **SigLIP so400m** | `google/siglip-so400m-patch14-384` | 1152 | Best | ~3.5 img/s | Yes |
+| **Mistral** | `mistralai/Mistral-Multimodal-Embed-1B` (pinned revision) | 1024 | Best, searched alone | ~10-20 img/s, CPU decoding is the limit | Yes |
+| SigLIP so400m | `google/siglip-so400m-patch14-384` | 1152 | Great | ~3.5 img/s | Yes |
 | ViT-B/32 | `openai/clip-vit-base-patch32` | 512 | Good | ~15 img/s | No |
 | ViT-B/16 | `openai/clip-vit-base-patch16` | 512 | Better | ~10 img/s | No |
 | ViT-L/14 | `openai/clip-vit-large-patch14` | 768 | Great | ~5 img/s | No |
@@ -2344,6 +2346,16 @@ Removed dead code from `models/data_models.py`: unused `UUID`/`uuid` imports; du
 - **Dates without EXIF** (`services/photo_date.py`): folder period first, then file name / file time if they agree with it, index time last. Source in `exif_data.PhotoDateSource` (`filename`, `folder`, `mtime`, `index_time`), shown as approximate; `folder` dates are left out of "on this day". Existing rows are not touched.
 - **Indexing**: EXIF rotation applied before embedding (JPEG; HEIC and RAW were fine); a file replaced in place (size changed) gets its embeddings and pHash reset and is indexed again, faces stay; a failed GPU batch is retried file by file instead of ending the run.
 - Tests: `tests/test_search_scoring.py`.
+
+### Mistral instead of four models (Dec 23, 2026)
+
+- **`CLIP_MODEL=Mistral`** (.env): search uses `clip_embedding_mistral` alone (`_search_models`). Any of the older names = the four older models fused as before; their columns and indexes are kept for that way back, but new photos get only Mistral vectors unless the older models are ticked in the admin page.
+- On 12 queries judged by eye Mistral found 79 right photos of 112, the fused four 71, SigLIP 2 69; Russian without translation 71. Small sample.
+- With one model that has an absolute score there is no fusion and no rank cutoff: `min_confidence` alone cuts the list. `services/search_scoring.py` holds its cosine -> confidence table and repeat thresholds.
+- **Model code**: `trust_remote_code` at a pinned revision that was read (no network, no file writes). Raise the revision only after reading the new code.
+- **Memory**: only the image half goes to the GPU (0.8 GB). On the CPU the halves become float32 on first use: the host has no AVX2 / bf16. `MALLOC_ARENA_MAX=2` saves ~2 GB with decoding threads.
+- **Decode ahead**: the next batch is decoded while the GPU works (`CLIPEmbedder.prefetch`). HEIC decodes at ~10/s on 8 threads, that is the ceiling, not the GPU. Photos are reduced to >= 896 px (JPEG draft, RAW half size) before the model's own resize to 448.
+- **Postgres**: `shared_buffers` 2 GB, `maintenance_work_mem` 1 GB, `shm_size` 2 GB for the parallel HNSW build (docker-compose.yml). Migration: `sql/migrate_add_mistral.sql`.
 
 ## Not Implemented
 

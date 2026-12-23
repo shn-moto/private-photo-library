@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS photo_index (
     clip_embedding_vit_b16 vector(512),
     clip_embedding_vit_l14 vector(768),
     clip_embedding_siglip vector(1152),
+    clip_embedding_mistral vector(1024),
     exif_data JSONB,
     -- Флаг индексации лиц (для оптимизации skip_indexed)
     faces_indexed INTEGER NOT NULL DEFAULT 0,
@@ -48,6 +49,10 @@ CREATE INDEX IF NOT EXISTS idx_photo_index_photo_date
     WHERE photo_date IS NOT NULL;
 
 -- HNSW индексы для каждой модели
+CREATE INDEX IF NOT EXISTS idx_clip_mistral_hnsw
+    ON photo_index USING hnsw (clip_embedding_mistral vector_cosine_ops)
+    WITH (m = 16, ef_construction = 128);
+
 CREATE INDEX IF NOT EXISTS idx_clip_siglip_hnsw
     ON photo_index USING hnsw (clip_embedding_siglip vector_cosine_ops)
     WITH (m = 16, ef_construction = 64);

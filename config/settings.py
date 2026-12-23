@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     )
     
     # CLIP модель (HuggingFace transformers)
-    CLIP_MODEL: str = "ViT-L/14"  # или ViT-B/32, ViT-B/16, SigLIP
+    CLIP_MODEL: str = "Mistral"  # или SigLIP, ViT-L/14, ViT-B/16, ViT-B/32 (тогда поиск идёт по этим четырём вместе)
     # CLIP_DEVICE / FACE_DEVICE - устройство ИНДЕКСАЦИИ ("auto" = GPU, если есть).
     # Поиск (текст -> эмбеддинг, лицо на одном фото) идёт на SEARCH_DEVICE (CPU):
     # GPU делят другие сервисы (голосовой ассистент: роутер), photolib берёт его

@@ -16,6 +16,7 @@ CLIP_EMBEDDING_DIM = 1152  # SigLIP so400m (legacy, для обратной со
 
 # Маппинг моделей на колонки БД
 CLIP_MODEL_COLUMNS = {
+    "Mistral": "clip_embedding_mistral",
     "ViT-B/32": "clip_embedding_vit_b32",
     "ViT-B/16": "clip_embedding_vit_b16",
     "ViT-L/14": "clip_embedding_vit_l14",
@@ -23,6 +24,7 @@ CLIP_MODEL_COLUMNS = {
 }
 
 CLIP_MODEL_DIMS = {
+    "Mistral": 1024,
     "ViT-B/32": 512,
     "ViT-B/16": 512,
     "ViT-L/14": 768,
@@ -146,6 +148,7 @@ class PhotoIndex(Base):
     clip_embedding_vit_b16 = Column(Vector(512), nullable=True)
     clip_embedding_vit_l14 = Column(Vector(768), nullable=True)
     clip_embedding_siglip = Column(Vector(1152), nullable=True)
+    clip_embedding_mistral = Column(Vector(1024), nullable=True)
 
     # Метаданные
     exif_data = Column(JSONB, nullable=True)

@@ -10,7 +10,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from services.photo_date import guess_photo_date
-from services.search_scoring import confidence, group_repeats
+from services.search_scoring import group_repeats, mistral_confidence, siglip_confidence
 
 NOW = datetime(2026, 12, 23, 12, 0)
 
@@ -45,8 +45,9 @@ def test_mtime_refines_the_folder(tmp_path):
 
 
 def test_confidence_grows():
-    values = confidence([0.0, 1e-4, 0.003, 0.02, 0.1, 0.9])
-    assert (np.diff(values) >= 0).all() and 0 <= values[0] and values[-1] < 1
+    for values in (siglip_confidence([0.0, 1e-4, 0.003, 0.02, 0.1, 0.9]),
+                   mistral_confidence([-0.1, 0.1, 0.15, 0.2, 0.25, 0.9])):
+        assert (np.diff(values) >= 0).all() and 0 <= values[0] and values[-1] < 1
 
 
 def test_repeats():

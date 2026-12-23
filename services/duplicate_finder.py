@@ -69,8 +69,8 @@ class DuplicateFinder:
             if self.clip_embedder:
                 embedding_column = self.clip_embedder.get_embedding_column()
             else:
-                # Fallback на SigLIP если embedder не передан
-                embedding_column = CLIP_MODEL_COLUMNS.get('SigLIP', 'clip_embedding_siglip')
+                # Embedder не передан - модель по умолчанию
+                embedding_column = CLIP_MODEL_COLUMNS[settings.CLIP_MODEL]
 
             # ef_search=40 достаточно для near-duplicate detection (threshold >= 0.95)
             # Близкие вектора находятся HNSW с recall >99% даже при низком ef_search

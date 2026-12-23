@@ -2,12 +2,14 @@
 
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Union, Optional
 import numpy as np
 import torch
 from PIL import Image, ImageFile, ImageOps
 
 from services import gpu_throttle
+from services.search_scoring import mistral_confidence, siglip_confidence
 
 # Разрешить загрузку усечённых изображений (truncated HEIC/JPG/PNG)
 # PIL заполняет недостающие байты нулями — визуально разница незаметна
@@ -95,7 +97,7 @@ except ImportError:
 
 # Transformers
 try:
-    from transformers import CLIPProcessor, CLIPModel, AutoModel, AutoImageProcessor, SiglipProcessor, SiglipTokenizer
+    from transformers import CLIPProcessor, CLIPModel, AutoModel, AutoImageProcessor, AutoTokenizer, SiglipProcessor, SiglipTokenizer
     HAS_TRANSFORMERS = True
 except ImportError:
     HAS_TRANSFORMERS = False
@@ -131,7 +133,15 @@ class CLIPEmbedder:
         "ViT-B/16": "openai/clip-vit-base-patch16",
         "ViT-L/14": "openai/clip-vit-large-patch14",
         "SigLIP": "google/siglip-so400m-patch14-384",
+        "Mistral": "mistralai/Mistral-Multimodal-Embed-1B",
     }
+
+    # Mistral ships its own model code. It was read at this revision: keep it pinned.
+    MISTRAL_REVISION = "bfdaf7bd6fd65a1c3c5cbb3cecf884ce153751ff"
+    # The model resizes the longest side to 448 itself. Photos are first brought down to
+    # at least twice that: a 45 MP picture as a float tensor takes half a gigabyte.
+    MISTRAL_MIN_SIDE = 896
+    MISTRAL_MAX_TOKENS = 256
 
     # Модели, которые используют AutoModel/AutoProcessor вместо CLIPModel/CLIPProcessor
     SIGLIP_MODELS = {"google/siglip-so400m-patch14-384"}
@@ -141,6 +151,7 @@ class CLIPEmbedder:
         "ViT-B/16": "clip_embedding_vit_b16",
         "ViT-L/14": "clip_embedding_vit_l14",
         "SigLIP": "clip_embedding_siglip",
+        "Mistral": "clip_embedding_mistral",
     }
 
     def __init__(self, model_name: str = "SigLIP", device: str = "cuda"):
@@ -148,6 +159,9 @@ class CLIPEmbedder:
             raise ImportError("transformers не установлен")
 
         self.model_name = model_name
+        # 8 threads for all decoding: batches queue up, they never take every core of the host
+        self._decoders = ThreadPoolExecutor(max_workers=8, thread_name_prefix="decode")
+        self._ahead = {}  # files of a batch -> its pictures being decoded, see prefetch()
         self.gpu_memory_gb: float = 0.0  # памяти занято этой моделью на GPU (delta при загрузке)
 
         # Проверка GPU
@@ -163,8 +177,11 @@ class CLIPEmbedder:
         logger.info(f"Загрузка модели {hf_model_name}...")
 
         self._is_siglip = hf_model_name in self.SIGLIP_MODELS
+        self._is_mistral = model_name == "Mistral"
 
-        if self._is_siglip:
+        if self._is_mistral:
+            self._load_mistral(hf_model_name)
+        elif self._is_siglip:
             self.model = AutoModel.from_pretrained(hf_model_name).to(self.device)
             image_processor = AutoImageProcessor.from_pretrained(hf_model_name)
             tokenizer = SiglipTokenizer.from_pretrained(hf_model_name)
@@ -197,49 +214,71 @@ class CLIPEmbedder:
         """Получить имя колонки в БД для текущей модели"""
         return self.EMBEDDING_COLUMNS.get(self.model_name, "clip_embedding")
 
+    def _load_mistral(self, hf_model_name: str):
+        source = dict(revision=self.MISTRAL_REVISION, trust_remote_code=True)
+        self.model = AutoModel.from_pretrained(hf_model_name, dtype=torch.bfloat16, **source)
+        self.model.temporal_encoder = None  # video only
+        # Only the image half goes to the GPU: indexing needs nothing else, and the card is
+        # shared. A half that works on the CPU becomes float32 on its first use: without
+        # bf16 instructions the CPU is many times slower in bf16. Until then its weights
+        # are the mapped file and take no memory of their own.
+        if str(self.device).startswith("cuda"):
+            self.model.vision_model.to(self.device)
+        self.processor = AutoImageProcessor.from_pretrained(hf_model_name, **source)
+        self.tokenizer = AutoTokenizer.from_pretrained(hf_model_name, **source)
+
+    def _image_inputs(self, images: List[Image.Image]):
+        """Pixels for the model, still in RAM (photos keep their proportions in Mistral: a list)."""
+        if self._is_mistral:
+            return {"pixel_values": self.processor(images=images)["pixel_values"]}
+        return self.processor(images=images, return_tensors="pt", padding=True)
+
+    def _image_features(self, inputs) -> np.ndarray:
+        """Unit vectors of prepared images, one row each."""
+        if self._is_mistral:
+            if self.device == "cpu":
+                self.model.vision_model.float()
+            outputs = self.model.get_image_features(inputs["pixel_values"])
+        else:
+            outputs = self.model.get_image_features(**inputs.to(self.device))
+        return self._unit_rows(outputs)
+
+    @staticmethod
+    def _unit_rows(outputs) -> np.ndarray:
+        # transformers 5.0+ возвращает объект, извлекаем тензор
+        features = getattr(outputs, "pooler_output", outputs).float()
+        # .cpu() waits for the GPU, so a time measured around this is the real busy time
+        return (features / features.norm(dim=-1, keepdim=True)).cpu().numpy().astype(np.float32)
+
     @torch.no_grad()
     def embed_image(self, image: Union[str, Image.Image, np.ndarray]) -> Optional[np.ndarray]:
         """Получить эмбеддинг одного изображения"""
         try:
-            if isinstance(image, str):
-                # Пропустить видео файлы
-                if is_video_file(image):
-                    return None
-
-                # RAW форматы (NEF, CR2, ARW и др.)
-                import os
-                ext = os.path.splitext(image)[1].lower()
-                if ext in RAW_EXTENSIONS:
-                    if not HAS_RAWPY:
-                        logger.warning(f"rawpy не установлен, пропуск RAW файла: {image}")
-                        return None
-                    with rawpy.imread(image) as raw:
-                        rgb = raw.postprocess(use_camera_wb=True, no_auto_bright=False)
-                    image = Image.fromarray(rgb)
-                else:
-                    image = upright_rgb(Image.open(image))
-            elif isinstance(image, np.ndarray):
-                image = Image.fromarray(image.astype('uint8')).convert("RGB")
-            elif isinstance(image, Image.Image):
-                image = upright_rgb(image)
-
-            inputs = self.processor(images=image, return_tensors="pt").to(self.device)
-
-            outputs = self.model.get_image_features(**inputs)
-            # transformers 5.0+ возвращает объект, извлекаем тензор
-            if hasattr(outputs, 'pooler_output'):
-                image_features = outputs.pooler_output
-            else:
-                image_features = outputs
-            image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-
-            return image_features.cpu().numpy().flatten().astype(np.float32)
-
+            loaded = self._load_single_image(image)
+            if loaded is None:
+                return None
+            return self._image_features(self._image_inputs([loaded]))[0]
         except Exception as e:
             logger.error(f"Ошибка эмбеддинга: {e}")
             return None
 
-    def _load_single_image(self, img: Union[str, Image.Image, np.ndarray]) -> Optional[Image.Image]:
+    def _shrink(self, image: Image.Image) -> Image.Image:
+        """Whole-number box reduction for Mistral; the other models get the photo as it is."""
+        factor = max(image.size) // self.MISTRAL_MIN_SIDE if self._is_mistral else 1
+        return image.reduce(factor) if factor > 1 else image
+
+    def prefetch(self, files: List[str]):
+        """Start decoding the next batch while the GPU works on this one. HEIC takes the CPU
+        longer than the model takes the GPU, so in turns each waited for the other."""
+        if files:
+            self._ahead[tuple(files)] = self._start_loading(files)
+
+    def _start_loading(self, batch: list):
+        errors = {}
+        return [self._decoders.submit(self._load_single_image, img, errors) for img in batch], errors
+
+    def _load_single_image(self, img: Union[str, Image.Image, np.ndarray],
+                           errors: Optional[dict] = None) -> Optional[Image.Image]:
         """Загрузить одно изображение (для параллельной загрузки)"""
         try:
             if isinstance(img, str):
@@ -255,27 +294,28 @@ class CLIPEmbedder:
                         logger.warning(f"rawpy не установлен, пропуск RAW файла: {img}")
                         return None
                     with rawpy.imread(img) as raw:
-                        rgb = raw.postprocess(use_camera_wb=True, no_auto_bright=False)
-                    return Image.fromarray(rgb)
+                        rgb = raw.postprocess(use_camera_wb=True, no_auto_bright=False, half_size=self._is_mistral)
+                    return self._shrink(Image.fromarray(rgb))
 
-                return upright_rgb(Image.open(img))
+                opened = Image.open(img)
+                if self._is_mistral:
+                    opened.draft("RGB", (self.MISTRAL_MIN_SIDE,) * 2)  # JPEG: decode a smaller picture
+                return self._shrink(upright_rgb(opened))
             elif isinstance(img, np.ndarray):
-                return Image.fromarray(img.astype('uint8')).convert("RGB")
+                return self._shrink(Image.fromarray(img.astype('uint8')).convert("RGB"))
             else:
-                return upright_rgb(img)
+                return self._shrink(upright_rgb(img))
         except Exception as e:
             logger.warning(f"Ошибка загрузки изображения {img}: {e}")
             # Сохраняем ошибку для последующего использования индексером
-            if isinstance(img, str) and hasattr(self, '_last_load_errors'):
-                self._last_load_errors[img] = str(e)
+            if isinstance(img, str) and errors is not None:
+                errors[img] = str(e)
             return None
 
     @torch.no_grad()
     def embed_images_batch(self, images: List[Union[str, Image.Image, np.ndarray]],
                           batch_size: int = 32) -> List[Optional[np.ndarray]]:
         """Получить эмбеддинги для батча изображений (GPU optimized)"""
-        from concurrent.futures import ThreadPoolExecutor
-
         # Словарь для сбора ошибок загрузки (file_path → error message)
         self._last_load_errors = {}
 
@@ -284,9 +324,10 @@ class CLIPEmbedder:
         for i in range(0, len(images), batch_size):
             batch = images[i:i + batch_size]
 
-            # Параллельная загрузка изображений (8 потоков)
-            with ThreadPoolExecutor(max_workers=8) as executor:
-                loaded_images = list(executor.map(self._load_single_image, batch))
+            ahead = self._ahead.pop(tuple(batch), None) if isinstance(batch[0], str) else None
+            futures, errors = ahead or self._start_loading(batch)
+            loaded_images = [future.result() for future in futures]
+            self._last_load_errors.update(errors)
 
             pil_images = []
             valid_indices = []
@@ -303,19 +344,9 @@ class CLIPEmbedder:
                 burst = gpu_throttle.burst_size(len(pil_images)) if on_gpu else len(pil_images)
                 parts = []
                 for b in range(0, len(pil_images), burst):
-                    inputs = self.processor(images=pil_images[b:b + burst], return_tensors="pt", padding=True)
-
+                    inputs = self._image_inputs(pil_images[b:b + burst])
                     burst_start = time.perf_counter()
-                    outputs = self.model.get_image_features(**inputs.to(self.device))
-                    # transformers 5.0+ возвращает объект, извлекаем тензор
-                    if hasattr(outputs, 'pooler_output'):
-                        image_features = outputs.pooler_output
-                    else:
-                        image_features = outputs
-                    image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-
-                    # .cpu() waits for the GPU, so the measured time is the real busy time
-                    parts.append(image_features.cpu().numpy().astype(np.float32))
+                    parts.append(self._image_features(inputs))
                     if on_gpu:
                         gpu_throttle.rest(time.perf_counter() - burst_start)
 
@@ -335,30 +366,34 @@ class CLIPEmbedder:
         padding = "max_length" if self._is_siglip else True
         return self.processor(text=texts, return_tensors="pt", padding=padding, truncation=True).to(self.device)
 
-    def match_probability(self, cosine: np.ndarray) -> Optional[np.ndarray]:
-        """The model's own "this text fits this image" probability, or None.
+    def match_confidence(self, cosine) -> Optional[np.ndarray]:
+        """Share of right photos to expect at this score, 0..1, or None for the CLIP models.
 
-        SigLIP is trained with a sigmoid loss, so its scores mean the same for every
-        query. CLIP's softmax scores do not: they only rank photos within one query.
+        SigLIP is trained with a sigmoid loss, so its scores mean the same for every query;
+        Mistral's cosine turned out to as well, when measured. CLIP's scores do not: they
+        only rank photos within one query.
         """
-        if not self._is_siglip:
-            return None
-        scale, bias = float(self.model.logit_scale.exp()), float(self.model.logit_bias)
-        return 1.0 / (1.0 + np.exp(-(scale * np.asarray(cosine, dtype=np.float64) + bias)))
+        cosine = np.asarray(cosine, dtype=np.float64)
+        if self._is_mistral:
+            return mistral_confidence(cosine)
+        if self._is_siglip:
+            scale, bias = float(self.model.logit_scale.exp()), float(self.model.logit_bias)
+            return siglip_confidence(1.0 / (1.0 + np.exp(-(scale * cosine + bias))))
+        return None
+
+    def _text_features(self, texts: List[str]) -> np.ndarray:
+        if self._is_mistral:
+            inputs = self.tokenizer(texts, padding=True, truncation=True, max_length=self.MISTRAL_MAX_TOKENS,
+                                    return_tensors="pt")
+            self.model.text_model.float()  # does nothing the second time
+            return self._unit_rows(self.model.get_text_features(inputs["input_ids"], inputs["attention_mask"]))
+        return self._unit_rows(self.model.get_text_features(**self._text_inputs(texts)))
 
     @torch.no_grad()
     def embed_text(self, text: str) -> Optional[np.ndarray]:
         """Получить эмбеддинг текста"""
         try:
-            inputs = self._text_inputs([text])
-            outputs = self.model.get_text_features(**inputs)
-            # transformers 5.0+ возвращает объект, извлекаем тензор
-            if hasattr(outputs, 'pooler_output'):
-                text_features = outputs.pooler_output
-            else:
-                text_features = outputs
-            text_features = text_features / text_features.norm(dim=-1, keepdim=True)
-            return text_features.cpu().numpy().flatten().astype(np.float32)
+            return self._text_features([text])[0]
         except Exception as e:
             logger.error(f"Ошибка эмбеддинга текста: {e}")
             return None
@@ -367,15 +402,7 @@ class CLIPEmbedder:
     def embed_texts_batch(self, texts: List[str]) -> List[Optional[np.ndarray]]:
         """Получить эмбеддинги для списка текстов"""
         try:
-            inputs = self._text_inputs(texts)
-            outputs = self.model.get_text_features(**inputs)
-            # transformers 5.0+ возвращает объект, извлекаем тензор
-            if hasattr(outputs, 'pooler_output'):
-                text_features = outputs.pooler_output
-            else:
-                text_features = outputs
-            text_features = text_features / text_features.norm(dim=-1, keepdim=True)
-            return list(text_features.cpu().numpy().astype(np.float32))
+            return list(self._text_features(texts))
         except Exception as e:
             logger.error(f"Ошибка батча текстовых эмбеддингов: {e}")
             return [None] * len(texts)

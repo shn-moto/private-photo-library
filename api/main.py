@@ -1786,6 +1786,7 @@ async def get_stats():
 
     session = db_manager.get_session()
     try:
+        from sqlalchemy import or_
         total_photos = session.query(PhotoIndex).count()
         
         # Статистика по моделям - считаем не-null значения для каждой колонки
@@ -1797,10 +1798,7 @@ async def get_stats():
                 
         # Общее число проиндексированных (хотя бы одной моделью)
         indexed_photos = session.query(PhotoIndex).filter(
-            (PhotoIndex.clip_embedding_vit_b32 != None) |
-            (PhotoIndex.clip_embedding_vit_b16 != None) |
-            (PhotoIndex.clip_embedding_vit_l14 != None) |
-            (PhotoIndex.clip_embedding_siglip != None)
+            or_(*(getattr(PhotoIndex, column) != None for column in CLIP_MODEL_COLUMNS.values()))
         ).count()
 
         # Faces stats
@@ -1984,6 +1982,16 @@ async def translate_query(query: str) -> str:
 # only multilingual model, so such a query is searched with SigLIP alone.
 MULTILINGUAL_CLIP_MODELS = ["SigLIP"]
 
+# Mistral alone beat every mix with the older models (Dec 23, 2026), and it reads Russian.
+# The older four are searched together while CLIP_MODEL names one of them: that is the way back.
+FUSED_CLIP_MODELS = ["SigLIP", "ViT-L/14", "ViT-B/16", "ViT-B/32"]
+
+
+def _search_models(query: str) -> List[str]:
+    if settings.CLIP_MODEL == "Mistral":
+        return ["Mistral"]
+    return MULTILINGUAL_CLIP_MODELS if _needs_multilingual_model(query) else FUSED_CLIP_MODELS
+
 
 def _needs_multilingual_model(query: str) -> bool:
     """True if the query still contains Cyrillic, i.e. it is not English."""
@@ -2060,13 +2068,7 @@ async def search_by_text(request: TextSearchRequest, fastapi_request: Request):
         # Мультимодельный поиск (RRF по всем загруженным моделям)
         if request.multi_model:
             t_clip = _time.perf_counter()
-            rrf_models = None
-            if _needs_multilingual_model(query):
-                rrf_models = MULTILINGUAL_CLIP_MODELS
-                logger.info(f"[SEARCH] non-English query left untranslated, "
-                            f"searching with {rrf_models} only: '{query[:50]}'")
             image_ids, sim_map, vote_map, conf_map = clip_search_image_ids(
-                models=rrf_models,
                 clip_query=query,
                 top_k=500,
                 formats=request.formats,
@@ -2107,7 +2109,7 @@ async def search_by_text(request: TextSearchRequest, fastapi_request: Request):
             return TextSearchResponse(
                 results=results,
                 translated_query=translated,
-                model="Multi-model RRF"
+                model="Mistral" if settings.CLIP_MODEL == "Mistral" else "Multi-model RRF"
             )
 
         # Одномодельный поиск
@@ -3532,17 +3534,19 @@ def find_repeats(image_ids: List[int]) -> Dict[int, int]:
     if len(image_ids) < 2 or not db_manager:
         return {}
     import numpy as np
-    from models.data_models import PhotoIndex
+    from models.data_models import PhotoIndex, CLIP_MODEL_COLUMNS
     from services.search_scoring import group_repeats
+    model = "Mistral" if settings.CLIP_MODEL == "Mistral" else "SigLIP"
+    vector = getattr(PhotoIndex, CLIP_MODEL_COLUMNS[model])
     session = db_manager.get_session()
     try:
-        rows = session.query(PhotoIndex.image_id, PhotoIndex.photo_date, PhotoIndex.clip_embedding_siglip).filter(
-            PhotoIndex.image_id.in_(image_ids), PhotoIndex.clip_embedding_siglip.isnot(None),
+        rows = session.query(PhotoIndex.image_id, PhotoIndex.photo_date, vector).filter(
+            PhotoIndex.image_id.in_(image_ids), vector.isnot(None),
             # screenshots of different texts look the same to the model: never fold them
             PhotoIndex.file_format != "png").all()
         return group_repeats(image_ids,
                              {r[0]: np.asarray(r[2], dtype=np.float32) for r in rows},
-                             {r[0]: r[1] for r in rows})
+                             {r[0]: r[1] for r in rows}, model)
     except Exception as e:
         logger.warning(f"Repeats not grouped: {e}")
         return {}
@@ -3554,6 +3558,7 @@ def find_repeats(image_ids: List[int]) -> Dict[int, int]:
 # multilingual and by far the strongest, ViT-B/32 the weakest — so an unweighted
 # vote lets two weak models outrank the best model's top hit.
 MODEL_RRF_WEIGHTS = {
+    "Mistral": 1.0,
     "SigLIP": 1.0,
     "ViT-L/14": 0.8,
     "ViT-B/16": 0.6,
@@ -3569,7 +3574,7 @@ SOLO_RANK_LIMIT = 10
 # SigLIP 0.128 is its own probability 0.1, where about 4 photos of 5 are right.
 #
 # The note below was measured while SigLIP got wrongly padded text. With the padding
-# fixed (2026-12-23) SigLIP does have an absolute score, see match_probability() and
+# fixed (2026-12-23) SigLIP does have an absolute score, see match_confidence() and
 # services/search_scoring.py; for the three CLIP models the note still holds.
 #
 # Why search does not (measured 2026-11-19 on 101k photos, ground truth from GPS:
@@ -3588,6 +3593,7 @@ SOLO_RANK_LIMIT = 10
 # So search depth is controlled by rank (the RRF cutoff), and scores are shown
 # relative to the query's own best match.
 MODEL_MIN_THRESHOLDS = {
+    "Mistral": 0.22,
     "SigLIP": 0.128,
     "ViT-B/32": 0.285,
     "ViT-B/16": 0.30,
@@ -3614,11 +3620,13 @@ def clip_search_image_ids(clip_query: str, top_k: int = 500, threshold: float = 
     """
     Multi-model CLIP search using Reciprocal Rank Fusion (RRF).
 
-    models: restrict the fusion to these models (default: all of CLIP_MODEL_COLUMNS).
+    models: search with these models (default: _search_models(), Mistral alone or the older
+        four). With one model that has an absolute score there is nothing to fuse: the list
+        is that model's own, and only min_confidence cuts it.
     noise_floors: also drop results below MODEL_MIN_THRESHOLDS - only for callers
         that write data on a match (see the note at MODEL_MIN_THRESHOLDS).
     min_confidence: drop photos less likely than this to show what was asked. The fused
-        rank decides the order, SigLIP's probability decides whether to show at all -
+        rank decides the order, the score of Mistral / SigLIP whether to show at all -
         this is what lets a search answer "nothing found".
 
     Each model has its own similarity range (SigLIP ~0.06-0.30, ViT-B/32 ~0.18-0.40).
@@ -3626,7 +3634,7 @@ def clip_search_image_ids(clip_query: str, top_k: int = 500, threshold: float = 
 
     Returns (ranked image_ids, {image_id: score}, {image_id: (votes, models_run)},
     {image_id: confidence}) where score is the photo's RRF score relative to the best one
-    in this result (top match = 1.0); confidence is empty if SigLIP did not run.
+    in this result (top match = 1.0); confidence is empty if neither Mistral nor SigLIP ran.
 
     Algorithm:
     1. For each loaded model: get top_k results sorted by similarity
@@ -3647,6 +3655,7 @@ def clip_search_image_ids(clip_query: str, top_k: int = 500, threshold: float = 
     if not db_manager:
         return [], {}, {}, {}
 
+    models = models or _search_models(clip_query)
     session = db_manager.get_session()
     try:
         # Without this the HNSW index caps every model's candidate list at 40 rows
@@ -3673,9 +3682,8 @@ def clip_search_image_ids(clip_query: str, top_k: int = 500, threshold: float = 
             cid_list = ",".join(str(int(i)) for i in candidate_ids)
             candidate_sql = f"AND image_id IN ({cid_list})"
 
-        for model_name, column_name in CLIP_MODEL_COLUMNS.items():
-            if models is not None and model_name not in models:
-                continue
+        for model_name in models:
+            column_name = CLIP_MODEL_COLUMNS[model_name]
             try:
                 embedder = get_clip_embedder(model_name)
             except Exception:
@@ -3686,7 +3694,7 @@ def clip_search_image_ids(clip_query: str, top_k: int = 500, threshold: float = 
                 continue
 
             embedding_str = '[' + ','.join(map(str, text_embedding)) + ']'
-            if embedder.match_probability(0.0) is not None:
+            if embedder.match_confidence(0.0) is not None:
                 judge = (embedder, column_name, embedding_str)
 
             query = sa_text(f"""
@@ -3726,6 +3734,8 @@ def clip_search_image_ids(clip_query: str, top_k: int = 500, threshold: float = 
             # Per-model adaptive cutoff (stricter when searching within candidate set)
             best_sim = raw_results[0][1]
             effective_cutoff = 0.80 if candidate_ids else relative_cutoff
+            if judge and len(models) == 1:
+                effective_cutoff = 0.0
             cutoff_sim = best_sim * effective_cutoff
             filtered = [(img_id, sim) for img_id, sim in raw_results if sim >= cutoff_sim]
 
@@ -3746,7 +3756,9 @@ def clip_search_image_ids(clip_query: str, top_k: int = 500, threshold: float = 
         # Sort by RRF score descending
         ranked = sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)
 
-        if candidate_ids:
+        if judge and len(models) == 1:
+            result_ids = [img_id for img_id, _ in ranked][:600]
+        elif candidate_ids:
             # When searching within a candidate set (e.g. person's photos),
             # use strict cutoff — small pool means even weak matches get decent RRF scores.
             # Baseline is a single-model rank-1 hit, for the same reason as below.
@@ -3789,20 +3801,19 @@ def clip_search_image_ids(clip_query: str, top_k: int = 500, threshold: float = 
                 ]
             result_ids = result_ids[:600]
 
-        # Judge every photo by SigLIP, also those only another model proposed
+        # Judge every photo by the model with an absolute score, also those only another one proposed
         confidences: Dict[int, float] = {}
         if judge and result_ids:
-            from services.search_scoring import confidence
             embedder, column_name, embedding_str = judge
             rows = session.execute(sa_text(f"""
                 SELECT image_id, 1 - ({column_name} <=> '{embedding_str}'::vector) AS similarity
                 FROM photo_index
                 WHERE image_id = ANY(:ids) AND {column_name} IS NOT NULL
             """), {"ids": result_ids}).fetchall()
-            values = confidence(embedder.match_probability([float(r.similarity) for r in rows]))
+            values = embedder.match_confidence([float(r.similarity) for r in rows])
             confidences = {r.image_id: round(float(v), 4) for r, v in zip(rows, values)}
             before = len(result_ids)
-            # a photo SigLIP has not indexed yet cannot be judged: keep it
+            # a photo that model has not indexed yet cannot be judged: keep it
             result_ids = [i for i in result_ids if confidences.get(i, 1.0) >= min_confidence]
             model_stats.append(f"confidence >= {min_confidence:.2f}: {before}→{len(result_ids)}")
             if not result_ids:
@@ -7867,7 +7878,7 @@ def _run_index_all(models: List[str], include_faces: bool, include_phash: bool,
 
 class IndexAllRequest(BaseModel):
     """Запрос на запуск очереди задач"""
-    models: List[str] = ["SigLIP"]
+    models: List[str] = ["Mistral"]
     include_faces: bool = True
     include_phash: bool = True
     include_cache_warm: bool = False
@@ -8748,14 +8759,14 @@ async def _optimize_clip_prompt(user_query: str, clip_model: str = None) -> dict
         return {"clip_prompt": user_query, "original_query": user_query}
 
     model_name = clip_model or (clip_embedder.model_name if clip_embedder else settings.CLIP_MODEL)
-    is_siglip = "siglip" in model_name.lower() or model_name == "SigLIP"
+    is_multilingual = model_name in ("SigLIP", "Mistral")
 
-    system = f"""You are an expert Prompt Engineer for CLIP-based image retrieval systems specializing in {'SigLIP (multilingual)' if is_siglip else 'CLIP (English)'} embeddings.
+    system = f"""You are an expert Prompt Engineer for CLIP-based image retrieval systems specializing in {model_name + ' (multilingual)' if is_multilingual else 'CLIP (English)'} embeddings.
 Your task: convert the user's query into a highly descriptive, visually-oriented prompt that maximizes cosine similarity in CLIP embeddings.
 Style: focus on lighting, textures, composition, colors, specific artistic styles, and scene details. Use concrete visual descriptors, avoid abstract metaphors.
 
 CLIP model in use: {model_name}
-{"This model (SigLIP) supports Russian and English natively. You can use Russian if the original query is in Russian, but English often gives better results for specific visual concepts." if is_siglip else "This model only works well with English. You MUST translate to English."}
+{"This model supports Russian and English natively. You can use Russian if the original query is in Russian, but English often gives better results for specific visual concepts." if is_multilingual else "This model only works well with English. You MUST translate to English."}
 
 OPTIMIZATION RULES:
 1. Focus on VISUAL elements only — what the camera would capture: objects, scenes, colors, composition, lighting, actions

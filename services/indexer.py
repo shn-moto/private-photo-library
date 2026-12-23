@@ -425,6 +425,10 @@ class IndexingService:
         finally:
             session.close()
 
+    def _decode_ahead(self, files: List[str]):
+        if str(self.clip_embedder.device).startswith("cuda"):  # on the CPU both want the same cores
+            self.clip_embedder.prefetch(files)
+
     def _embed_batch(self, batch_files: List[str]):
         """Embeddings of a batch, and the files the model could not take (not their fault).
 
@@ -531,6 +535,9 @@ class IndexingService:
                     torch.cuda.empty_cache()
             except Exception:
                 pass
+
+            # The next batch is decoded meanwhile
+            self._decode_ahead(files_to_index[batch_end:batch_end + self.batch_size])
 
             # Получаем эмбеддинги батчем на GPU
             embeddings, skipped_files = self._embed_batch(batch_files)
