@@ -1920,14 +1920,16 @@ async def _translate_with_claude(query: str) -> Optional[str]:
         client = _get_anthropic_client()
         response = await client.messages.create(
             model=settings.ANTHROPIC_MODEL,
-            max_tokens=200,
+            max_tokens=1024,  # the thinking counts too
             system=("Translate the user's photo search query into English. "
                     "Reply with the translation only - no quotes, no comments. "
                     "If it is already English, repeat it unchanged."),
             messages=[{"role": "user", "content": query}],
             output_config={"effort": "low"},
         )
-        if response.stop_reason == "refusal":
+        # A refusal or a cut-off answer must not get into the translation cache
+        if response.stop_reason != "end_turn":
+            logger.warning(f"Claude translation stopped: {response.stop_reason}")
             return None
         return _claude_text(response) or None
     except Exception as e:
@@ -7422,7 +7424,7 @@ async def _geocode_place(query: str) -> Optional[dict]:
             client = _get_anthropic_client()
             response = await client.messages.create(
                 model=settings.ANTHROPIC_MODEL,
-                max_tokens=512,
+                max_tokens=1024,
                 system=(
                     "You return GPS coordinates for a place. "
                     "Reply ONLY with JSON: {\"lat\": NUMBER, \"lon\": NUMBER, \"name\": \"SHORT DESCRIPTION\"} "
@@ -8708,7 +8710,7 @@ Return ONLY the optimized prompt text, nothing else. No quotes, no explanation."
         client = _get_anthropic_client()
         response = await client.messages.create(
             model=settings.ANTHROPIC_MODEL,
-            max_tokens=512,  # a CLIP prompt is 5-15 words
+            max_tokens=1024,  # a CLIP prompt is 5-15 words; the thinking counts too
             system=system,
             messages=[{"role": "user", "content": user_query}],
             output_config={"effort": "low"},
@@ -10060,7 +10062,7 @@ async def ai_photo_chat(req: PhotoChatRequest, request: Request):
         for _ in range(4):
             kwargs = {
                 "model": settings.ANTHROPIC_MODEL,
-                "max_tokens": 2048,
+                "max_tokens": 4096,
                 "system": system_prompt,
                 "messages": messages,
                 "output_config": {"effort": "medium"},  # vision Q&A benefits from a bit more

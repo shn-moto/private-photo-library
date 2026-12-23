@@ -88,7 +88,7 @@ class Settings(BaseSettings):
 
     # Claude AI Assistant (search/map assistants, CLIP prompt, photo vision chat)
     ANTHROPIC_API_KEY: Optional[str] = None
-    ANTHROPIC_MODEL: str = "claude-sonnet-5"
+    ANTHROPIC_MODEL: str = "claude-sonnet-5-6"
 
     # Auth / Session
     SESSION_TIMEOUT_MINUTES: int = 30

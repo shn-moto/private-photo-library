@@ -2193,7 +2193,7 @@ Removed dead code from `models/data_models.py`: unused `UUID`/`uuid` imports; du
 
 - **Why**: Google switched the Gemini API to prepaid billing, so the key was dropped.
 - **Not a config swap** — the two APIs differ in message shape, roles, image encoding and response envelope, so all four call sites were rewritten against the official `anthropic` SDK (added to `requirements.txt`): the shared assistant helper (`_call_gemini_api` → `_call_claude_api`, used by `/ai/assistant` and `/ai/search-assistant`), `/ai/clip-prompt`, `/ai/photo-chat` (vision), and the Gemini fallback inside `_geocode_place`.
-- **Model**: `ANTHROPIC_MODEL`, default `claude-sonnet-5`. `ANTHROPIC_API_KEY` in `.env`, both passed through `docker-compose.yml`. The `GEMINI_*` settings stay defined so an existing `.env` still parses, but nothing reads them any more.
+- **Model**: `ANTHROPIC_MODEL`, default `claude-sonnet-5-6` (since Dec 23, 2026; was `claude-sonnet-5`; efforts re-checked on it and kept: `low` = `medium` for the JSON turns, `max_tokens` raised because thinking counts towards it). `ANTHROPIC_API_KEY` in `.env`, both passed through `docker-compose.yml`. The `GEMINI_*` settings stay defined so an existing `.env` still parses, but nothing reads them any more.
 - **API differences that shaped the code**:
   - `temperature` / `top_p` are **rejected** by current Claude models — removed; the prompts do the steering.
   - The manual 429 retry loop is gone: the SDK retries 429/5xx itself.
