@@ -9085,7 +9085,7 @@ def _build_ai_system_prompt(persons: List[dict], current_state: dict) -> str:
 The user is looking at a world map of their geotagged photos and wants to filter them using natural language.
 
 TODAY'S DATE: {today}
-Use this to resolve relative date references (e.g. "год назад" = one year before today, "прошлым летом" = summer of the previous year, "на прошлой неделе" = last 7 days, etc.).
+Use this to resolve relative date references (e.g. "год назад" = one year before today, "прошлым летом" / "прошлой зимой" = the most recent such season that is already over, even if it was this year; "летом прошлого года" = summer of the previous calendar year, "на прошлой неделе" = last 7 days, etc.).
 
 AVAILABLE PERSONS IN DATABASE:
 {person_list}
@@ -9278,7 +9278,7 @@ The user wants to search their photo collection using natural language.
 The search uses CLIP/SigLIP visual embeddings — multi-model Reciprocal Rank Fusion across all available models.
 
 TODAY'S DATE: {today}
-Use this to resolve relative date references (e.g. "год назад" = one year before today, "прошлым летом" = summer of the previous year, "на прошлой неделе" = last 7 days, etc.).
+Use this to resolve relative date references (e.g. "год назад" = one year before today, "прошлым летом" / "прошлой зимой" = the most recent such season that is already over, even if it was this year; "летом прошлого года" = summer of the previous calendar year, "на прошлой неделе" = last 7 days, etc.).
 
 AVAILABLE PERSONS IN DATABASE:
 {person_list}
