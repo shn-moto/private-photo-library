@@ -301,7 +301,8 @@ window.ExifInfo = (() => {
 
         // ── Dates ─────────────────────────────
         html += _section('📅 Даты');
-        const dateDisplay = _formatDate(d.photo_date) || '—';
+        const approx = { filename: 'из имени файла', folder: 'по папке', mtime: 'по времени файла', index_time: 'дата добавления' }[exif.PhotoDateSource];
+        const dateDisplay = (_formatDate(d.photo_date) || '—') + (d.photo_date && approx ? ` (примерно, ${approx})` : '');
         if (_isAdmin) {
             const rawDate = d.photo_date || '';
             html += `<tr><td class="exif-key">Дата снимка</td><td class="exif-val highlight" id="exif-date-cell">${dateDisplay}<button class="exif-edit-btn" onclick="event.stopPropagation();ExifInfo._editDate('${rawDate}')">✏️</button></td></tr>`;

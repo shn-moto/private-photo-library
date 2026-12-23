@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from sqlalchemy import text
 from config.settings import settings
 from db.database import DatabaseManager, PhotoIndexRepository
+from services.search_scoring import DEFAULT_MIN_CONFIDENCE
 
 # Настройка логирования: консоль (WARNING+) + файл (INFO+)
 def setup_logging():
@@ -1150,6 +1151,11 @@ class SearchResult(BaseModel):
     # (models that ranked this photo, models that ran) for a multi-model search
     votes: Optional[int] = None
     models_run: Optional[int] = None
+    # Expected chance (0..1) that the photo shows what was asked; `similarity` only
+    # orders one result list. None when the search did not run SigLIP.
+    confidence: Optional[float] = None
+    # The better ranked photo of this list that this one repeats (burst, copy)
+    repeat_of: Optional[int] = None
 
 
 class TextSearchResponse(BaseModel):
@@ -2059,7 +2065,7 @@ async def search_by_text(request: TextSearchRequest, fastapi_request: Request):
                 rrf_models = MULTILINGUAL_CLIP_MODELS
                 logger.info(f"[SEARCH] non-English query left untranslated, "
                             f"searching with {rrf_models} only: '{query[:50]}'")
-            image_ids, sim_map, vote_map = clip_search_image_ids(
+            image_ids, sim_map, vote_map, conf_map = clip_search_image_ids(
                 models=rrf_models,
                 clip_query=query,
                 top_k=500,
@@ -2071,29 +2077,28 @@ async def search_by_text(request: TextSearchRequest, fastapi_request: Request):
                 geo_filters=geo_filters,
                 tag_ids=request.tag_ids,
                 exclude_tag_ids=request.exclude_tag_ids,
-                include_hidden=include_hidden
+                include_hidden=include_hidden,
+                min_confidence=request.similarity_threshold
             )
             t_clip_done = _time.perf_counter() - t_clip
-            # The slider trims the tail relative to this query's best match (the same
-            # score the UI prints on the badge). It used to compare against an
-            # absolute per-model scale, which emptied every short query ("beach"
-            # -> 0 results) without improving precision - see MODEL_MIN_THRESHOLDS.
-            if request.similarity_threshold > 0:
-                before = len(image_ids)
-                image_ids = [i for i in image_ids
-                             if sim_map.get(i, 0.0) >= request.similarity_threshold]
-                if before != len(image_ids):
-                    logger.info(f"[SEARCH] threshold {request.similarity_threshold:.2f}: "
-                                f"{before} → {len(image_ids)}")
-            # Ограничить результаты по top_k
-            image_ids = image_ids[:request.top_k]
+            # Repeats of a shot stay in the answer, marked, and do not use up top_k
+            repeats = find_repeats(image_ids)
+            kept, shown = [], 0
+            for i in image_ids:
+                if i not in repeats:
+                    if shown == request.top_k:
+                        break
+                    shown += 1
+                kept.append(i)
+            image_ids = kept
             t_fetch = _time.perf_counter()
             results = fetch_search_results_by_ids(image_ids, formats=request.formats,
                                                    date_from=request.date_from, date_to=request.date_to,
                                                    geo_filters=geo_filters,
                                                    exclude_tag_ids=request.exclude_tag_ids,
                                                    include_hidden=include_hidden,
-                                                   similarity_map=sim_map, vote_map=vote_map)
+                                                   similarity_map=sim_map, vote_map=vote_map,
+                                                   confidence_map=conf_map, repeats=repeats)
             t_fetch_done = _time.perf_counter() - t_fetch
             t_total = _time.perf_counter() - t_start
             logger.info(f"[SEARCH] RRF '{request.query[:50]}' → {len(results)} results | "
@@ -2172,8 +2177,8 @@ async def search_by_image(
 
         # Прочитать загруженный файл
         contents = await file.read()
-        image = Image.open(io.BytesIO(contents)).convert('RGB')
-        image_array = np.array(image)
+        from services.clip_embedder import upright_rgb
+        image_array = np.array(upright_rgb(Image.open(io.BytesIO(contents))))
 
         # Получить эмбиддинг изображения
         image_embedding = embedder.embed_image(image_array)
@@ -2498,6 +2503,10 @@ async def update_photo_metadata(
         # Update photo_date
         if "photo_date" in body:
             val = body["photo_date"]
+            # Set by hand, so it is no longer an approximate one
+            from services.photo_date import SOURCE_KEY
+            if isinstance(photo.exif_data, dict) and SOURCE_KEY in photo.exif_data:
+                photo.exif_data = {k: v for k, v in photo.exif_data.items() if k != SOURCE_KEY}
             if val is None or val == "":
                 photo.photo_date = None
                 updated_fields.append("photo_date")
@@ -3434,7 +3443,7 @@ def search_by_clip_embedding(embedding: List[float], top_k: int, threshold: floa
         session.close()
 
 
-def fetch_search_results_by_ids(image_ids: List[int], formats: Optional[List[str]] = None, date_from: Optional[str] = None, date_to: Optional[str] = None, geo_filters: dict = None, exclude_tag_ids: Optional[List[int]] = None, include_hidden: bool = False, similarity_map: Optional[Dict[int, float]] = None, vote_map: Optional[Dict[int, tuple]] = None) -> List[SearchResult]:
+def fetch_search_results_by_ids(image_ids: List[int], formats: Optional[List[str]] = None, date_from: Optional[str] = None, date_to: Optional[str] = None, geo_filters: dict = None, exclude_tag_ids: Optional[List[int]] = None, include_hidden: bool = False, similarity_map: Optional[Dict[int, float]] = None, vote_map: Optional[Dict[int, tuple]] = None, confidence_map: Optional[Dict[int, float]] = None, repeats: Optional[Dict[int, int]] = None) -> List[SearchResult]:
     """Fetch SearchResult objects for given image_ids, preserving order (RRF rank).
     If similarity_map is provided, uses real normalized similarities instead of rank-based formula."""
     if not image_ids or not db_manager:
@@ -3494,6 +3503,8 @@ def fetch_search_results_by_ids(image_ids: List[int], formats: Optional[List[str
                 tags=tags_map.get(img_id, []),
                 votes=(vote_map or {}).get(img_id, (None, None))[0],
                 models_run=(vote_map or {}).get(img_id, (None, None))[1],
+                confidence=(confidence_map or {}).get(img_id),
+                repeat_of=(repeats or {}).get(img_id),
             ))
 
         return results
@@ -3510,6 +3521,33 @@ def _set_ef_search(session, top_k: int) -> None:
     from sqlalchemy import text as sa_text
     ef = max(100, min(1000, int(top_k * 1.2)))
     session.execute(sa_text(f"SET LOCAL hnsw.ef_search = {ef}"))
+    # The filters (hidden, person, dates...) are applied to what the index returned. Keep
+    # reading the index until LIMIT rows pass them: a quarter of the archive is hidden, and
+    # a "top 500" used to come back with 80-470 rows. Bounded by hnsw.max_scan_tuples.
+    session.execute(sa_text("SET LOCAL hnsw.iterative_scan = strict_order"))
+
+
+def find_repeats(image_ids: List[int]) -> Dict[int, int]:
+    """{photo: the better ranked photo it repeats} for a ranked result list."""
+    if len(image_ids) < 2 or not db_manager:
+        return {}
+    import numpy as np
+    from models.data_models import PhotoIndex
+    from services.search_scoring import group_repeats
+    session = db_manager.get_session()
+    try:
+        rows = session.query(PhotoIndex.image_id, PhotoIndex.photo_date, PhotoIndex.clip_embedding_siglip).filter(
+            PhotoIndex.image_id.in_(image_ids), PhotoIndex.clip_embedding_siglip.isnot(None),
+            # screenshots of different texts look the same to the model: never fold them
+            PhotoIndex.file_format != "png").all()
+        return group_repeats(image_ids,
+                             {r[0]: np.asarray(r[2], dtype=np.float32) for r in rows},
+                             {r[0]: r[1] for r in rows})
+    except Exception as e:
+        logger.warning(f"Repeats not grouped: {e}")
+        return {}
+    finally:
+        session.close()
 
 
 # Per-model RRF weights. The models are not equally good at this job — SigLIP is
@@ -3528,6 +3566,11 @@ SOLO_RANK_LIMIT = 10
 
 # Per-model absolute similarity floors. Used ONLY where a false positive writes
 # data (admin CLIP -> tag assignment, noise_floors=True); search does not use them.
+# SigLIP 0.128 is its own probability 0.1, where about 4 photos of 5 are right.
+#
+# The note below was measured while SigLIP got wrongly padded text. With the padding
+# fixed (2026-12-23) SigLIP does have an absolute score, see match_probability() and
+# services/search_scoring.py; for the three CLIP models the note still holds.
 #
 # Why search does not (measured 2026-11-19 on 101k photos, ground truth from GPS:
 # "photo taken on the coast" for sea queries, PNG for screenshot queries):
@@ -3545,7 +3588,7 @@ SOLO_RANK_LIMIT = 10
 # So search depth is controlled by rank (the RRF cutoff), and scores are shown
 # relative to the query's own best match.
 MODEL_MIN_THRESHOLDS = {
-    "SigLIP": 0.10,
+    "SigLIP": 0.128,
     "ViT-B/32": 0.285,
     "ViT-B/16": 0.30,
     "ViT-L/14": 0.245,
@@ -3565,20 +3608,25 @@ def clip_search_image_ids(clip_query: str, top_k: int = 500, threshold: float = 
                           exclude_tag_ids: Optional[List[int]] = None,
                           include_hidden: bool = False,
                           models: Optional[List[str]] = None,
-                          noise_floors: bool = False) -> Tuple[List[int], Dict[int, float]]:
+                          noise_floors: bool = False,
+                          min_confidence: float = DEFAULT_MIN_CONFIDENCE
+                          ) -> Tuple[List[int], Dict[int, float], Dict[int, tuple], Dict[int, float]]:
     """
     Multi-model CLIP search using Reciprocal Rank Fusion (RRF).
 
     models: restrict the fusion to these models (default: all of CLIP_MODEL_COLUMNS).
     noise_floors: also drop results below MODEL_MIN_THRESHOLDS - only for callers
         that write data on a match (see the note at MODEL_MIN_THRESHOLDS).
+    min_confidence: drop photos less likely than this to show what was asked. The fused
+        rank decides the order, SigLIP's probability decides whether to show at all -
+        this is what lets a search answer "nothing found".
 
     Each model has its own similarity range (SigLIP ~0.06-0.30, ViT-B/32 ~0.18-0.40).
     RRF merges ranked lists without needing score normalization.
 
-    Returns (ranked image_ids, {image_id: score}, {image_id: (votes, models_run)})
-    where score is the photo's RRF
-    score relative to the best one in this result (top match = 1.0).
+    Returns (ranked image_ids, {image_id: score}, {image_id: (votes, models_run)},
+    {image_id: confidence}) where score is the photo's RRF score relative to the best one
+    in this result (top match = 1.0); confidence is empty if SigLIP did not run.
 
     Algorithm:
     1. For each loaded model: get top_k results sorted by similarity
@@ -3597,7 +3645,7 @@ def clip_search_image_ids(clip_query: str, top_k: int = 500, threshold: float = 
     from sqlalchemy import text as sa_text
 
     if not db_manager:
-        return [], {}, {}
+        return [], {}, {}, {}
 
     session = db_manager.get_session()
     try:
@@ -3609,6 +3657,7 @@ def clip_search_image_ids(clip_query: str, top_k: int = 500, threshold: float = 
         best_rank = {}    # image_id -> best rank it reached in any single model
         num_models = 0
         model_stats = []
+        judge = None      # (embedder, column, text vector) of the model with an absolute score
         k = 60  # RRF constant
 
         # Build shared filter SQL once — same for all models
@@ -3637,6 +3686,8 @@ def clip_search_image_ids(clip_query: str, top_k: int = 500, threshold: float = 
                 continue
 
             embedding_str = '[' + ','.join(map(str, text_embedding)) + ']'
+            if embedder.match_probability(0.0) is not None:
+                judge = (embedder, column_name, embedding_str)
 
             query = sa_text(f"""
                 SELECT image_id,
@@ -3690,7 +3741,7 @@ def clip_search_image_ids(clip_query: str, top_k: int = 500, threshold: float = 
                                f"(best={best_sim:.4f}, cut={cutoff_sim:.4f})")
 
         if not rrf_scores:
-            return [], {}, {}
+            return [], {}, {}, {}
 
         # Sort by RRF score descending
         ranked = sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)
@@ -3709,7 +3760,8 @@ def clip_search_image_ids(clip_query: str, top_k: int = 500, threshold: float = 
             #    consensus hit (~3/61), and rrf_cutoff of that (~0.0172) is above
             #    what any single-model rank-1 hit can ever reach (1/61 = 0.0164),
             #    so the strongest model's own top results were all discarded.
-            # 2. Hard limit: max 300 results (tighter to reduce noise)
+            # 2. Hard limit: max 600 results (the noise is cut by confidence below, and
+            #    half of a list can be repeats of the same shots)
             single_top = 1.0 / (k + 1)
             min_rrf = single_top * rrf_cutoff
             result_ids = [img_id for img_id, score in ranked if score >= min_rrf]
@@ -3728,19 +3780,38 @@ def clip_search_image_ids(clip_query: str, top_k: int = 500, threshold: float = 
             #    The best-score ratio inside the filter against the whole archive
             #    fails too: "beach" over 2026, which holds no coastal photo at all,
             #    still reaches 0.98-1.00 of the archive-wide best in every model.
-            #    So the Nov 19 conclusion stands - no score here says "no match".
+            #    So no rank says "no match"; SigLIP's probability below does.
             if num_models >= 2:
                 result_ids = [
                     img_id for img_id in result_ids
                     if vote_counts.get(img_id, 0) >= 2
                     or best_rank.get(img_id, 1 << 30) <= SOLO_RANK_LIMIT
                 ]
-            result_ids = result_ids[:300]
+            result_ids = result_ids[:600]
 
-        # Score relative to this query's best match: an absolute cosine says nothing
-        # about match quality across prompts (see MODEL_MIN_THRESHOLDS), the fused
-        # rank does. Top match = 1.0; a single-model rank-1 hit next to a 4-model
-        # consensus top lands around 0.35.
+        # Judge every photo by SigLIP, also those only another model proposed
+        confidences: Dict[int, float] = {}
+        if judge and result_ids:
+            from services.search_scoring import confidence
+            embedder, column_name, embedding_str = judge
+            rows = session.execute(sa_text(f"""
+                SELECT image_id, 1 - ({column_name} <=> '{embedding_str}'::vector) AS similarity
+                FROM photo_index
+                WHERE image_id = ANY(:ids) AND {column_name} IS NOT NULL
+            """), {"ids": result_ids}).fetchall()
+            values = confidence(embedder.match_probability([float(r.similarity) for r in rows]))
+            confidences = {r.image_id: round(float(v), 4) for r, v in zip(rows, values)}
+            before = len(result_ids)
+            # a photo SigLIP has not indexed yet cannot be judged: keep it
+            result_ids = [i for i in result_ids if confidences.get(i, 1.0) >= min_confidence]
+            model_stats.append(f"confidence >= {min_confidence:.2f}: {before}→{len(result_ids)}")
+            if not result_ids:
+                logger.info(f"Multi-model RRF search '{clip_query[:60]}': nothing confident enough. "
+                            + " | ".join(model_stats))
+                return [], {}, {}, {}
+
+        # Order within this result only. Top match = 1.0; a single-model rank-1 hit next
+        # to a 4-model consensus top lands around 0.35.
         best_rrf = rrf_scores[result_ids[0]] if result_ids else 1.0
         result_sim_map = {img_id: round(rrf_scores[img_id] / best_rrf, 4) for img_id in result_ids}
         # How many of the models that ran agree on each photo. This is the honest
@@ -3753,11 +3824,11 @@ def clip_search_image_ids(clip_query: str, top_k: int = 500, threshold: float = 
                      f"{len(rrf_scores)} unique → {len(result_ids)} final "
                      f"({num_models} models, {multi_vote} multi-vote). "
                      + " | ".join(model_stats))
-        return result_ids, result_sim_map, result_votes
+        return result_ids, result_sim_map, result_votes, confidences
 
     except Exception as e:
         logger.error(f"Multi-model CLIP search error: {e}", exc_info=True)
-        return [], {}, {}
+        return [], {}, {}, {}
     finally:
         session.close()
 
@@ -5038,7 +5109,7 @@ async def get_map_clusters(request: MapClusterRequest, fastapi_request: Request)
                 }
                 logger.info(f"[CLUSTERS] CLIP search with geo filter: {geo_for_clip}")
 
-            clip_ids, _, _ = clip_search_image_ids(
+            clip_ids, _, _, _ = clip_search_image_ids(
                 request.clip_query, top_k=500, threshold=0.01,
                 rrf_cutoff=0.35,
                 candidate_ids=person_candidate_ids,
@@ -5325,7 +5396,7 @@ async def get_map_photos(
                         FaceModel3.person_id.in_(pid_list2)
                     ).distinct()
                     person_candidate_ids = [row[0] for row in person_photo_q.all()]
-            clip_match_ids, _, _ = clip_search_image_ids(
+            clip_match_ids, _, _, _ = clip_search_image_ids(
                 clip_query, top_k=500, threshold=0.01,
                 rrf_cutoff=0.35,
                 candidate_ids=person_candidate_ids
@@ -5442,6 +5513,7 @@ async def search_in_area(
 
         session = db_manager.get_session()
         try:
+            _set_ef_search(session, top_k)
             query = text(f"""
                 SELECT
                     image_id,
@@ -5461,6 +5533,9 @@ async def search_in_area(
                   {_build_hidden_filter_sql(getattr(fastapi_request.state, 'is_admin', True))}
                   {_build_tag_filter_sql(request.tag_ids)}
                   {_build_tag_exclude_filter_sql(request.exclude_tag_ids)}
+                  {_build_person_filter_sql(request.person_ids, request.person_mode)}
+                  {_build_date_filter_sql(request.date_from, request.date_to)}
+                  {_build_format_filter_sql(request.formats)}
                 ORDER BY {embedding_column} <=> '{embedding_str}'::vector
                 LIMIT :top_k
             """)
@@ -6678,7 +6753,7 @@ class PersonClipSearchRequest(BaseModel):
 
 
 @app.post("/search/person-clip")
-async def search_person_with_clip(request: PersonClipSearchRequest):
+async def search_person_with_clip(request: PersonClipSearchRequest, fastapi_request: Request):
     """
     Комбинированный поиск: найти фотографии с конкретным человеком,
     соответствующие текстовому описанию.
@@ -6738,6 +6813,7 @@ async def search_person_with_clip(request: PersonClipSearchRequest):
 
             # SQL с фильтром по image_ids
             image_ids_str = ','.join(map(str, image_ids))
+            _set_ef_search(session, request.top_k)
 
             query = text(f"""
                 SELECT
@@ -6749,6 +6825,7 @@ async def search_person_with_clip(request: PersonClipSearchRequest):
                 FROM photo_index
                 WHERE {embedding_column} IS NOT NULL
                   AND image_id IN ({image_ids_str})
+                  {_build_hidden_filter_sql(getattr(fastapi_request.state, "is_admin", False))}
                 ORDER BY {embedding_column} <=> '{embedding_str}'::vector
                 LIMIT :top_k
             """)
@@ -8255,7 +8332,7 @@ async def clip_tag_assign(req: ClipTagAssignRequest, request: Request):
 
     # 1. Get matching image IDs via CLIP search
     if req.model == "multi":
-        image_ids, _, _ = clip_search_image_ids(
+        image_ids, _, _, _ = clip_search_image_ids(
             clip_query=req.query,
             top_k=req.top_k,
             threshold=req.threshold if req.threshold > 0 else 0.01,
@@ -8264,6 +8341,7 @@ async def clip_tag_assign(req: ClipTagAssignRequest, request: Request):
             relative_cutoff=0.0 if req.threshold > 0 else 0.65,
             # Auto-tagging writes data on every match: keep the absolute floors here
             noise_floors=True,
+            min_confidence=0.0,
         )
     else:
         # Ensure the specific model is loaded
@@ -8302,6 +8380,7 @@ async def clip_tag_assign(req: ClipTagAssignRequest, request: Request):
         session = db_manager.get_session()
         try:
             rows = []
+            _set_ef_search(session, req.top_k)
             for row in session.execute(query, {'threshold': base_threshold, 'top_k': req.top_k}):
                 rows.append((row.image_id, float(row.similarity)))
 
@@ -10301,6 +10380,8 @@ async def memories_on_this_day(
                 WHERE p.photo_date IS NOT NULL
                   AND to_char(p.photo_date, 'MM-DD') = ANY(:days)
                   AND EXTRACT(YEAR FROM p.photo_date) < :year
+                  -- a date taken from the folder is only right to the month or year
+                  AND COALESCE(p.exif_data->>'PhotoDateSource', '') <> 'folder'
                   AND NOT p.is_hidden
                   AND NOT COALESCE(p.index_failed, FALSE)
                   -- photos, not screenshots: PNG/GIF are screenshots in this archive, and tiny images are not memories

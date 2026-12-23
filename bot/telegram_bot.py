@@ -253,7 +253,7 @@ async def search_by_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         search_request = {
             "query": "",
             "top_k": TOP_K,
-            "similarity_threshold": 0.1,
+            "similarity_threshold": 0.2,
             "formats": BOT_FORMATS,
             "multi_model": True,
         }
@@ -345,10 +345,12 @@ async def search_by_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(no_results_text)
             return
 
+        # one photo per burst: the few places are too precious for repeats
+        results = [r for r in results if r.get("repeat_of") is None]
         media_group = []
         for item in results[:TOP_K]:
             image_id = item["image_id"]
-            similarity = item.get("similarity", 0)
+            similarity = item.get("confidence") or item.get("similarity", 0)
             file_name = item.get("file_name", "")
 
             img_bytes = await fetch_image(client, image_id)

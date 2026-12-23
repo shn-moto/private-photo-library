@@ -9,6 +9,7 @@ import time
 
 from config.settings import settings
 from services.image_processor import ImageProcessor
+from services.photo_date import SOURCE_KEY, guess_photo_date
 
 try:
     from services.clip_embedder import CLIPEmbedder
@@ -328,7 +329,9 @@ class IndexingService:
             
             while offset < total_count:
                 # Обрабатываем батчами для прогресса
-                photos = session.query(PhotoIndex).offset(offset).limit(batch_size).all()
+                # ORDER BY: without it the pages of OFFSET may overlap and skip rows
+                photos = (session.query(PhotoIndex.image_id, PhotoIndex.file_path)
+                          .order_by(PhotoIndex.image_id).offset(offset).limit(batch_size).all())
                 
                 for photo in photos:
                     stats['checked'] += 1
@@ -378,6 +381,76 @@ class IndexingService:
         
         return stats
 
+    def reset_replaced_files(self, file_paths: List[str]) -> int:
+        """Forget the embeddings and pHash of photos whose file was replaced in place.
+
+        The path stays the same, so they counted as indexed and kept describing the old
+        picture. A changed size is the sign. Faces stay: they carry people assigned by hand.
+        """
+        from models.data_models import PhotoIndex, CLIP_MODEL_COLUMNS
+
+        on_disk = set(file_paths)
+        session = self.db_manager.get_session()
+        try:
+            replaced = []
+            query = session.query(PhotoIndex.image_id, PhotoIndex.file_path, PhotoIndex.file_size)
+            if len(on_disk) <= 1000:  # a few uploaded files, not a scan of the archive
+                query = query.filter(PhotoIndex.file_path.in_(on_disk))
+            for image_id, path, size in query:
+                if size is None or path not in on_disk:
+                    continue
+                try:
+                    current = os.stat(path).st_size
+                except OSError:
+                    continue
+                if current > 0 and current != size:
+                    replaced.append((image_id, path, current))
+
+            for image_id, path, current in replaced:
+                values = {column: None for column in CLIP_MODEL_COLUMNS.values()}
+                dimensions = self.image_processor.get_image_dimensions(path)
+                if dimensions:
+                    values.update(width=dimensions[0], height=dimensions[1])
+                session.query(PhotoIndex).filter(PhotoIndex.image_id == image_id).update(
+                    {**values, "phash": None, "file_size": current,
+                     "index_failed": False, "fail_reason": None}, synchronize_session=False)
+            session.commit()
+            if replaced:
+                logger.info(f"Replaced files, will be indexed again by every model that runs: {len(replaced)}")
+            return len(replaced)
+        except Exception as e:
+            session.rollback()
+            logger.error(f"Check for replaced files failed: {e}")
+            return 0
+        finally:
+            session.close()
+
+    def _embed_batch(self, batch_files: List[str]):
+        """Embeddings of a batch, and the files the model could not take (not their fault).
+
+        One failure on the GPU (out of memory, usually) used to end the whole run.
+        """
+        try:
+            return self.clip_embedder.embed_images_batch(batch_files, batch_size=len(batch_files)), set()
+        except Exception as e:
+            logger.warning(f"Batch of {len(batch_files)} failed ({e}), retrying one by one")
+        embeddings, skipped, load_errors = [], set(), {}
+        for path in batch_files:
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                embeddings.append(self.clip_embedder.embed_images_batch([path], batch_size=1)[0])
+                load_errors.update(self.clip_embedder._last_load_errors)
+            except Exception as e:
+                logger.error(f"Not indexed this time, will be retried on the next run: {path}: {e}")
+                embeddings.append(None)
+                skipped.add(path)
+        self.clip_embedder._last_load_errors = load_errors
+        if len(batch_files) > 1 and len(skipped) == len(batch_files):
+            raise RuntimeError("The model failed on every file of a batch, stopping")
+        return embeddings, skipped
+
     def index_batch(self, file_paths: List[str]) -> Dict[str, int]:
         """
         Индексировать батч изображений с GPU ускорением
@@ -401,6 +474,7 @@ class IndexingService:
 
         # Фильтруем уже проиндексированные файлы
         logger.info("Проверка уже проиндексированных файлов...")
+        self.reset_replaced_files(file_paths)
         indexed_paths = self.get_indexed_paths()
 
         files_to_index = []
@@ -459,7 +533,7 @@ class IndexingService:
                 pass
 
             # Получаем эмбеддинги батчем на GPU
-            embeddings = self.clip_embedder.embed_images_batch(batch_files, batch_size=len(batch_files))
+            embeddings, skipped_files = self._embed_batch(batch_files)
 
             gpu_time = time.time() - batch_start_time
 
@@ -474,6 +548,8 @@ class IndexingService:
                 for i, (file_path, embedding) in enumerate(zip(batch_files, embeddings)):
                     if embedding is None:
                         results['failed'] += 1
+                        if file_path in skipped_files:
+                            continue
                         # Достаём реальную причину ошибки из embedder (если есть)
                         load_errors = getattr(self.clip_embedder, '_last_load_errors', {})
                         actual_reason = load_errors.get(file_path)
@@ -551,12 +627,12 @@ class IndexingService:
                             except Exception as exif_err:
                                 logger.debug(f"EXIF extraction failed for {file_path}: {exif_err}")
 
-                            # Нет даты в EXIF (фото из Telegram, скриншоты) → дата индексации,
-                            # чтобы новое фото было в начале выдачи при сортировке по дате,
-                            # а не терялось в хвосте NULLS LAST
+                            # No EXIF date (messengers, screenshots, scans): take it from the
+                            # folder, the file name or the file time, and mark it as approximate
                             if photo_date is None:
-                                photo_date = datetime.now()
-                                logger.debug(f"No EXIF date for {file_path}, using index time {photo_date}")
+                                photo_date, date_source = guess_photo_date(file_path)
+                                exif_data = {**(exif_data or {}), SOURCE_KEY: date_source}
+                                logger.debug(f"No EXIF date for {file_path}, using {date_source}: {photo_date}")
 
                             photo_data = {
                                 'file_path': file_path,

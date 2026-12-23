@@ -5,7 +5,7 @@ import time
 from typing import List, Union, Optional
 import numpy as np
 import torch
-from PIL import Image, ImageFile
+from PIL import Image, ImageFile, ImageOps
 
 from services import gpu_throttle
 
@@ -114,6 +114,15 @@ def log_gpu_info():
         return False
 
 
+def upright_rgb(image: Image.Image) -> Image.Image:
+    """RGB with the EXIF rotation applied: convert() alone leaves phone JPEGs on their side."""
+    try:
+        image = ImageOps.exif_transpose(image)
+    except Exception as e:  # broken EXIF must not cost us the photo
+        logger.debug(f"EXIF rotation skipped: {e}")
+    return image.convert("RGB")
+
+
 class CLIPEmbedder:
     """Генератор эмбеддингов на основе CLIP (HuggingFace)"""
 
@@ -208,11 +217,11 @@ class CLIPEmbedder:
                         rgb = raw.postprocess(use_camera_wb=True, no_auto_bright=False)
                     image = Image.fromarray(rgb)
                 else:
-                    image = Image.open(image).convert("RGB")
+                    image = upright_rgb(Image.open(image))
             elif isinstance(image, np.ndarray):
                 image = Image.fromarray(image.astype('uint8')).convert("RGB")
             elif isinstance(image, Image.Image):
-                image = image.convert("RGB")
+                image = upright_rgb(image)
 
             inputs = self.processor(images=image, return_tensors="pt").to(self.device)
 
@@ -249,11 +258,11 @@ class CLIPEmbedder:
                         rgb = raw.postprocess(use_camera_wb=True, no_auto_bright=False)
                     return Image.fromarray(rgb)
 
-                return Image.open(img).convert("RGB")
+                return upright_rgb(Image.open(img))
             elif isinstance(img, np.ndarray):
                 return Image.fromarray(img.astype('uint8')).convert("RGB")
             else:
-                return img.convert("RGB")
+                return upright_rgb(img)
         except Exception as e:
             logger.warning(f"Ошибка загрузки изображения {img}: {e}")
             # Сохраняем ошибку для последующего использования индексером
@@ -319,11 +328,29 @@ class CLIPEmbedder:
 
         return all_embeddings
 
+    def _text_inputs(self, texts: List[str]):
+        # SigLIP was trained on text padded to the full length and reads the last token:
+        # with padding=True a short query gets a different, much weaker embedding
+        # ("screenshot": precision@50 0.14 instead of 0.96). CLIP reads the EOS token.
+        padding = "max_length" if self._is_siglip else True
+        return self.processor(text=texts, return_tensors="pt", padding=padding, truncation=True).to(self.device)
+
+    def match_probability(self, cosine: np.ndarray) -> Optional[np.ndarray]:
+        """The model's own "this text fits this image" probability, or None.
+
+        SigLIP is trained with a sigmoid loss, so its scores mean the same for every
+        query. CLIP's softmax scores do not: they only rank photos within one query.
+        """
+        if not self._is_siglip:
+            return None
+        scale, bias = float(self.model.logit_scale.exp()), float(self.model.logit_bias)
+        return 1.0 / (1.0 + np.exp(-(scale * np.asarray(cosine, dtype=np.float64) + bias)))
+
     @torch.no_grad()
     def embed_text(self, text: str) -> Optional[np.ndarray]:
         """Получить эмбеддинг текста"""
         try:
-            inputs = self.processor(text=[text], return_tensors="pt", padding=True, truncation=True).to(self.device)
+            inputs = self._text_inputs([text])
             outputs = self.model.get_text_features(**inputs)
             # transformers 5.0+ возвращает объект, извлекаем тензор
             if hasattr(outputs, 'pooler_output'):
@@ -340,7 +367,7 @@ class CLIPEmbedder:
     def embed_texts_batch(self, texts: List[str]) -> List[Optional[np.ndarray]]:
         """Получить эмбеддинги для списка текстов"""
         try:
-            inputs = self.processor(text=texts, return_tensors="pt", padding=True, truncation=True).to(self.device)
+            inputs = self._text_inputs(texts)
             outputs = self.model.get_text_features(**inputs)
             # transformers 5.0+ возвращает объект, извлекаем тензор
             if hasattr(outputs, 'pooler_output'):

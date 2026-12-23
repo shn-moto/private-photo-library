@@ -354,6 +354,25 @@
         }
         .mosaic.size-sm .sim-badge { font-size: 8px; padding: 1px 4px; }
 
+        /* "+N" on a photo that stands for a burst or copies; a click unfolds them */
+        .image-card .repeats-badge {
+            position: absolute;
+            top: 28px;
+            left: 6px;
+            padding: 2px 6px;
+            border: none;
+            border-radius: 4px;
+            background: rgba(0,0,0,0.7);
+            color: #fff;
+            font-size: 11px;
+            font-weight: 700;
+            cursor: pointer;
+            z-index: 3;
+        }
+        .image-card .repeats-badge:hover { background: rgba(0,0,0,0.9); }
+        .image-card.repeat { outline: 2px dashed #888; outline-offset: -2px; }
+        .mosaic.size-sm .repeats-badge { top: 20px; font-size: 9px; padding: 1px 4px; }
+
         /* GPS badge */
         .image-card .gps-badge {
             position: absolute;
@@ -1588,10 +1607,10 @@
                 </select>
             </div>
             <div class="setting-row">
-                <label>Сходство AI</label>
+                <label title="Прятать фото, которые подходят под запрос с меньшей вероятностью">Уверенность AI</label>
                 <div style="display:flex;align-items:center;gap:6px;">
-                    <input type="range" id="thresholdSlider" min="0" max="50" value="10" step="1">
-                    <span class="setting-value" id="thresholdValue">10%</span>
+                    <input type="range" id="thresholdSlider" min="0" max="90" value="20" step="1">
+                    <span class="setting-value" id="thresholdValue">20%</span>
                 </div>
             </div>
             <div class="setting-row">
@@ -1898,6 +1917,7 @@
         let selectMode = false;
         let selectedItems = new Set();
         let currentResults = [];
+        const expandedRepeats = new Set(); // photos whose burst / copies are unfolded
         let selectedPersonIds = [];
         // 'and' = all selected persons on one photo, 'or' = any of them. Manual selection
         // in the picker stays 'or'; only the AI assistant asks for 'and' ("X and Y together").
@@ -2007,7 +2027,7 @@
             // Switch to clip results mode (no infinite scroll)
             filterMode = false;
 
-            const threshold = parseInt(thresholdSlider?.value || 10) / 100;
+            const threshold = parseInt(thresholdSlider?.value || 20) / 100;
             const topK = parseInt(topKSelect?.value || 100);
             const formats = getAllowedFormats();
             const allFormatsSelected = [...formatFilters].every(f => f.checked);
@@ -2080,9 +2100,8 @@
                     return;
                 }
 
-                // RRF decides WHICH photos come back; the badge decides the order.
-                // Safe now that MODEL_SIM_RANGES is calibrated per model — before that,
-                // sorting here floated the weakest model's inflated scores to the top.
+                // similarity is the fused rank (the order), confidence is what the badge shows
+                expandedRepeats.clear();
                 results.sort((a, b) => b.similarity - a.similarity);
                 currentResults = results;
 
@@ -2239,6 +2258,30 @@
             mosaic.innerHTML = Array.from({length: n}, () => '<div class="skeleton-card"></div>').join('');
         }
 
+        // A burst or copies of one shot are shown as their best photo; if that one left
+        // the list (deleted, filtered out), the rest stand on their own again
+        function isRepeat(r) {
+            return r.repeat_of != null && currentResults.some(x => x.image_id === r.repeat_of);
+        }
+        function repeatsOf(r) {
+            return currentResults.filter(x => x.repeat_of === r.image_id);
+        }
+        function shownResults() {
+            return currentResults.filter(r => !isRepeat(r) || expandedRepeats.has(r.repeat_of));
+        }
+        function toggleRepeats(event, imageId) {
+            event.stopPropagation();
+            if (expandedRepeats.has(imageId)) {
+                expandedRepeats.delete(imageId);
+                // nothing may stay selected out of sight
+                repeatsOf({image_id: imageId}).forEach(r => selectedItems.delete(r.image_id));
+            } else {
+                expandedRepeats.add(imageId);
+            }
+            renderResults();
+            updateSelectionUI();
+        }
+
         // Render a single card HTML string
         function renderCard(r) {
             const filename = r.file_path.split('/').pop().split('\\').pop();
@@ -2250,20 +2293,26 @@
             const dateStr = r.photo_date
                 ? new Date(r.photo_date).toLocaleDateString('ru-RU')
                 : '';
-            // similarity is relative to this query's best match (top = 100%):
-            // >=40% close to the top / found by several models, <20% the tail
-            const simPct = r.similarity > 0.001 ? Math.round(r.similarity * 100) : 0;
+            // Text search: how likely the photo shows what was asked. Similar photos: cosine.
+            const sure = r.confidence ?? r.similarity;
+            const simPct = sure > 0.001 ? Math.round(sure * 100) : 0;
+            const simTitle = r.confidence != null ? 'Вероятность, что фото подходит под запрос' : 'Сходство';
             const simBadge = (!filterMode && simPct > 0)
-                ? `<span class="sim-badge" title="Сходство относительно лучшего совпадения" style="background:${simPct >= 40 ? '#22c55e' : simPct >= 20 ? '#f59e0b' : '#e94560'}">${simPct}%</span>`
+                ? `<span class="sim-badge" title="${simTitle}" style="background:${simPct >= 65 ? '#22c55e' : simPct >= 40 ? '#f59e0b' : '#e94560'}">${simPct}%</span>`
+                : '';
+            const repeats = repeatsOf(r).length;
+            const repeatsBadge = repeats
+                ? `<button class="repeats-badge" title="Похожие кадры: показать или скрыть" onclick="toggleRepeats(event, ${r.image_id})">${expandedRepeats.has(r.image_id) ? '−' : '+'}${repeats}</button>`
                 : '';
             return `
-                <div class="image-card ${isSelected ? 'selected' : ''}"
+                <div class="image-card ${isSelected ? 'selected' : ''} ${isRepeat(r) ? 'repeat' : ''}"
                      data-id="${r.image_id}"
                      data-path="${r.file_path}"
                      onclick="handleCardClick(event, '${r.image_id}', '${filename.replace(/'/g, "\\'")}', ${r.similarity})">
                     <div class="select-checkbox"></div>
                     ${gpsIcon}
                     ${simBadge}
+                    ${repeatsBadge}
                     <span class="format-badge">${ext}</span>
                     <img src="/image/${r.image_id}/thumb${r.rotation ? '?r=' + r.rotation : ''}" loading="lazy" alt="${filename}">
                     <div class="overlay">
@@ -2307,10 +2356,12 @@
                     // "relevance" = sort by similarity descending
                     currentResults.sort((a, b) => b.similarity - a.similarity);
                 }
+                // Repeats right after their photo, on the page and in the lightbox
+                currentResults = currentResults.filter(r => !isRepeat(r)).flatMap(r => [r, ...repeatsOf(r)]);
             }
 
             mosaic.className = `mosaic size-${tileSizeSelect?.value || 'lg'}`;
-            mosaic.innerHTML = currentResults.map(r => renderCard(r)).join('');
+            mosaic.innerHTML = shownResults().map(r => renderCard(r)).join('');
 
             // Render tag pills and info badges on each thumbnail
             currentResults.forEach(r => {
@@ -2400,7 +2451,7 @@
             if (tagBtn) tagBtn.style.display = count > 0 ? 'inline-flex' : 'none';
             const selectAllBtn = document.getElementById('selectAllBtn');
             if (selectAllBtn) {
-                const total = currentResults.length;
+                const total = shownResults().length;
                 const allSel = total > 0 && count === total;
                 selectAllBtn.style.display = selectMode ? 'inline-flex' : 'none';
                 selectAllBtn.querySelector('.sel-icon').textContent = allSel ? '☒' : '☑';
@@ -2444,8 +2495,9 @@
 
         // Select-all button
         document.getElementById('selectAllBtn')?.addEventListener('click', () => {
-            const allSel = currentResults.length > 0 && currentResults.every(r => selectedItems.has(r.image_id));
-            currentResults.forEach(r => {
+            const shown = shownResults(); // never select photos folded under a "+N"
+            const allSel = shown.length > 0 && shown.every(r => selectedItems.has(r.image_id));
+            shown.forEach(r => {
                 const card = mosaic.querySelector(`[data-id="${r.image_id}"]`);
                 if (allSel) { selectedItems.delete(r.image_id); card?.classList.remove('selected'); }
                 else        { selectedItems.add(r.image_id);    card?.classList.add('selected'); }
@@ -2585,6 +2637,7 @@
                     // Синхронизировать массив
                     currentResults = currentResults.filter(r => !toRemove.has(r.image_id));
                     exitSelectMode();
+                    if (!filterMode) renderResults(); // repeats of a deleted photo come back into view
                 }
 
                 // Показать только настоящие ошибки (не "не найден в БД")
@@ -3271,7 +3324,8 @@
             showFaces = false;
             toggleFacesBtn.classList.remove('active');
 
-            lightboxInfo.innerHTML = `<strong>${filename}</strong> — ${(similarity * 100).toFixed(1)}% совпадение`;
+            const sure = currentResults[currentLightboxIndex]?.confidence ?? similarity;
+            lightboxInfo.innerHTML = `<strong>${filename}</strong> — ${(sure * 100).toFixed(1)}% совпадение`;
             lightbox.classList.add('active');
             updateLightboxNav();
 

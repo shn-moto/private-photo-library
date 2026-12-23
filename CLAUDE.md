@@ -580,7 +580,8 @@ Available at `http://localhost:8000/` when API is running.
 **Features:**
 - Text search with optional auto-translation (ru -> en, toggle via checkbox)
 - SigLIP supports Russian natively, translation is optional
-- Adjustable similarity threshold (0-50%) — relative to the query's best match, same scale as the badge
+- Adjustable confidence threshold (0-90%, default 20%) — the chance that a photo shows what was asked, same scale as the badge
+- Bursts and copies are folded under their best photo ("+N" badge, click to unfold)
 - Results count selector (10/20/50/100)
 - Results sorted by relevance (best match top-left)
 - **File type filters** — checkboxes for JPG, HEIC, PNG, NEF
@@ -1318,7 +1319,7 @@ docker run --rm --gpus all pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime \
   - No absolute per-model floors in search since Nov 19, 2026 (see that entry); they remain only for admin CLIP→tag (`noise_floors=True`)
   - Per-model adaptive cutoff: keep results >= best_score × relative_cutoff
   - RRF scoring: `sum(weight/(k + rank))` across models, k=60 (standard constant)
-  - Final cutoff relative to a single-model rank-1 hit + 300 result hard limit
+  - Final cutoff relative to a single-model rank-1 hit + 600 result hard limit, then SigLIP confidence (Dec 23, 2026)
   - Returned score = RRF score / best RRF score of the query (top match = 1.0)
   - `clip_search_image_ids()` — main RRF function
   - `fetch_search_results_by_ids()` — fetch results preserving RRF rank order
@@ -2331,6 +2332,18 @@ Removed dead code from `models/data_models.py`: unused `UUID`/`uuid` imports; du
 - `.env`: `GPU_DUTY_PCT=100` = full speed, `GPU_TEMP_LIMIT=0` = no temperature pause; recreate `api` (and `cloudflared`) after a change.
 - Embeddings are the same as at full speed (min cosine 0.9999999 on 64 photos, bursts of 4 against 16).
 - **Faces on the GPU again**: `insightface` pulled in the CPU-only `onnxruntime` over `onnxruntime-gpu`, and 1.32 needs CUDA 13 (the image has 12.4), so faces silently ran on the CPU. The Dockerfile now removes both and installs `onnxruntime-gpu==1.23.2` (CUDA 12). On 48 photos: 11.9 img/s against 3.5 on the CPU, the same 39 faces. `FaceEmbedder.on_gpu` tells the real device (a warning is logged on a fallback); faces are throttled only on the GPU.
+
+### Search confidence, repeats, dates without EXIF (Dec 23, 2026)
+
+- **SigLIP text padding**: the text went in with `padding=True`, the model is trained on `padding="max_length"`. "screenshot" precision@50 0.14 → 0.96. Images are not affected, no reindex needed (`CLIPEmbedder._text_inputs`).
+- **Absolute score**: with the padding fixed SigLIP's own sigmoid probability means the same for every query (`match_probability`). `services/search_scoring.confidence()` turns it into the share of right photos measured by eye. This replaces the Nov 19 conclusion "no absolute score".
+  - The order is still the RRF fusion of 4 models; confidence decides whether to show a photo (`min_confidence`, default 0.20, = `similarity_threshold` of a `multi_model` search). "man playing guitar" 167 → 14 photos, "sumo wrestlers" → nothing. Meaningless words still find something.
+  - `SearchResult.confidence` is what the badge shows, `similarity` only orders one list.
+- **Filters**: `hnsw.iterative_scan = strict_order` next to `ef_search` (`_set_ef_search`): the index is read until LIMIT rows pass the filters (was 80-470 of 500). `/map/search` obeys person / date / format, `/search/person-clip` leaves hidden photos out.
+- **Repeats**: `group_repeats()` - cosine ≥ 0.97 at any time, or ≥ 0.90 within 5 min; PNG never. They stay in the answer with `repeat_of`, do not use up `top_k`; the UI never selects a folded one.
+- **Dates without EXIF** (`services/photo_date.py`): folder period first, then file name / file time if they agree with it, index time last. Source in `exif_data.PhotoDateSource` (`filename`, `folder`, `mtime`, `index_time`), shown as approximate; `folder` dates are left out of "on this day". Existing rows are not touched.
+- **Indexing**: EXIF rotation applied before embedding (JPEG; HEIC and RAW were fine); a file replaced in place (size changed) gets its embeddings and pHash reset and is indexed again, faces stay; a failed GPU batch is retried file by file instead of ending the run.
+- Tests: `tests/test_search_scoring.py`.
 
 ## Not Implemented
 

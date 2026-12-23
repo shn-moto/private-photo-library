@@ -472,7 +472,7 @@ class ImageProcessor:
             'ModifyDate'
         ]
 
-        exif_data = self.extract_exif(file_path)
+        exif_data = self.extract_exif(file_path) or {}
 
         for tag in date_tags:
             if tag in exif_data:
