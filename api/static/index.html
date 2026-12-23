@@ -1641,7 +1641,7 @@
             <div class="indexing-header">
                 <div class="indexing-icon"></div>
                 <span class="indexing-title" id="indexingTitle">Индексация CLIP</span>
-                <span class="indexing-model" id="indexingModel">SigLIP</span>
+                <span class="indexing-model" id="indexingModel">Mistral</span>
             </div>
             <div class="indexing-progress-wrapper">
                 <div class="indexing-progress-bar">
@@ -2038,7 +2038,7 @@
             exitSelectMode();
 
             try {
-                // Build request body — always multi-model RRF
+                // Build request body: multi_model = the server's search model(s)
                 const requestBody = {
                     query,
                     top_k: topK,

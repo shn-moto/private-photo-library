@@ -1070,6 +1070,7 @@
             <div class="checkbox-group" style="margin-bottom: 12px;">
                 <span style="font-size: 12px; color: #888; margin-right: 4px;">CLIP:</span>
                 <label class="checkbox-label"><input type="checkbox" id="chkMistral" checked> Mistral</label>
+                <span style="font-size: 12px; color: #888; margin: 0 4px;" title="Поиск их не использует. Нужны, только если вернуть CLIP_MODEL на старую модель">запасные:</span>
                 <label class="checkbox-label"><input type="checkbox" id="chkSiglip"> SigLIP</label>
                 <label class="checkbox-label"><input type="checkbox" id="chkVitL"> ViT-L/14</label>
                 <label class="checkbox-label"><input type="checkbox" id="chkVitB16"> ViT-B/16</label>
@@ -1459,7 +1460,7 @@
                     <span class="card-title" style="color: #60a5fa;">CLIP Модели</span>
                     <span id="modelsLoadedCount" style="font-size: 12px; color: #888;">загружено: —</span>
                 </div>
-                <div style="font-size: 12px; color: #888; margin-bottom: 10px;">При старте индексации незадействованные модели выгружаются автоматически. Прогрей нужные вручную для мультимодельного RRF поиска.</div>
+                <div style="font-size: 12px; color: #888; margin-bottom: 10px;">При старте индексации незадействованные модели выгружаются автоматически. Поиск сам загружает модель, помеченную default.</div>
                 <div id="modelsListContainer"></div>
                 <div style="margin-top: 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                     <button class="btn btn-start" style="background: #60a5fa; border-color: #60a5fa;" onclick="warmAllModels()">&#8679; Загрузить все</button>
@@ -1827,7 +1828,7 @@
 
         // ==================== Index All ====================
 
-        const QUEUE_CHECKBOXES = ['chkSiglip', 'chkVitL', 'chkVitB16', 'chkVitB32', 'chkFaces', 'chkPhash', 'chkCacheWarm', 'chkHeavyOnlyQueue'];
+        const QUEUE_CHECKBOXES = ['chkMistral', 'chkSiglip', 'chkVitL', 'chkVitB16', 'chkVitB32', 'chkFaces', 'chkPhash', 'chkCacheWarm', 'chkHeavyOnlyQueue'];
 
         function setQueueCheckboxes(disabled) {
             QUEUE_CHECKBOXES.forEach(id => { document.getElementById(id).disabled = disabled; });
