@@ -2768,6 +2768,7 @@
 
         function closeLightbox() {
             lightbox.classList.remove('active');
+            PhotoAIChat.reset();  // reopening a photo starts a new chat
             lightboxImg.src = '';
             currentLightboxImageId = null;
             currentLightboxIndex = -1;

@@ -1160,6 +1160,7 @@ function openLightbox(imageId) {
 
 function closeLightbox() {
     lightbox.classList.remove('active');
+    PhotoAIChat.reset();  // reopening a photo starts a new chat
     lbImg.src = '';
     closeFacePopup();
     const tagsRow = document.getElementById('lightboxTagsRow');

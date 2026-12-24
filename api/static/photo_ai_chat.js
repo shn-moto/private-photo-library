@@ -12,6 +12,7 @@
  *   init({ getImageId })    — initialize (pass function returning current lightbox image_id)
  *   open()                  — open chat panel
  *   close()                 — close chat panel
+ *   reset()                 — forget the conversation; pages call it when the lightbox closes
  *   onImageChanged()        — reset conversation when user navigates to another photo
  */
 window.PhotoAIChat = (function () {
@@ -25,6 +26,7 @@ window.PhotoAIChat = (function () {
     var _history = [];   // conversation_history for server
     var _imageId = null;  // current photo id
     var _loading = false;
+    var _session = 0;     // grows on every reset, so a late answer cannot land in a new chat
 
     // ── CSS injection ────────────────────────────────────────────────────
     if (!document.getElementById('photo-ai-chat-styles')) {
@@ -353,7 +355,11 @@ window.PhotoAIChat = (function () {
         // Chips
         div.querySelectorAll('.pai-chip').forEach(function (chip) {
             chip.onclick = function () {
+                if (_loading) return;
                 var q = chip.getAttribute('data-q');
+                // The button means "from scratch": with the old history the assistant
+                // carries the previous draft's settings over to the new photo.
+                if (chip.classList.contains('pai-chip-doc')) _forget();
                 _inputEl.value = q;
                 _send();
             };
@@ -497,6 +503,15 @@ window.PhotoAIChat = (function () {
         if (d) d.remove();
     }
 
+    // Start over: the next message goes without history.
+    function _forget() {
+        _session++;
+        _history = [];
+        if (_chatEl) _chatEl.innerHTML = '';
+        _loading = false;
+        if (_sendBtn) _sendBtn.disabled = false;
+    }
+
     // ── Send message ─────────────────────────────────────────────────────
 
     async function _send() {
@@ -510,9 +525,9 @@ window.PhotoAIChat = (function () {
         // Reset history if image changed
         if (imageId !== _imageId) {
             _imageId = imageId;
-            _history = [];
-            _chatEl.innerHTML = '';
+            _forget();
         }
+        var session = _session;
 
         _inputEl.value = '';
         _inputEl.style.height = 'auto';
@@ -536,17 +551,20 @@ window.PhotoAIChat = (function () {
                 })
             });
 
+            if (session !== _session) return;  // the chat was started over meanwhile
             _hideDots();
 
             if (!resp.ok) {
                 var errData = {};
                 try { errData = await resp.json(); } catch (_) {}
+                if (session !== _session) return;
                 var errMsg = errData.detail || ('Ошибка: ' + resp.status);
                 _addMsg('assistant', '\u274C ' + errMsg);
                 return;
             }
 
             var data = await resp.json();
+            if (session !== _session) return;
             _addMsg('assistant', data.message || '(пустой ответ)');
             if (data.preview) _addPreview(data.preview);
             // The words "скачай"/"сохрани" go through a tool; a download can only
@@ -557,12 +575,15 @@ window.PhotoAIChat = (function () {
             _history = data.conversation_history || _history;
 
         } catch (err) {
+            if (session !== _session) return;
             _hideDots();
             _addMsg('assistant', '\u274C Ошибка связи: ' + err.message);
         } finally {
-            _loading = false;
-            _sendBtn.disabled = false;
-            _inputEl.focus();
+            if (session === _session) {
+                _loading = false;
+                _sendBtn.disabled = false;
+                _inputEl.focus();
+            }
         }
     }
 
@@ -580,8 +601,7 @@ window.PhotoAIChat = (function () {
         // If image changed, reset chat
         if (imageId && imageId !== _imageId) {
             _imageId = imageId;
-            _history = [];
-            _chatEl.innerHTML = '';
+            _forget();
         }
 
         _panel.classList.add('open');
@@ -590,6 +610,12 @@ window.PhotoAIChat = (function () {
 
     function close() {
         if (_panel) _panel.classList.remove('open');
+    }
+
+    function reset() {
+        close();
+        _imageId = null;
+        _forget();
     }
 
     function onImageChanged() {
@@ -601,6 +627,7 @@ window.PhotoAIChat = (function () {
         init: init,
         open: open,
         close: close,
+        reset: reset,
         onImageChanged: onImageChanged
     };
 })();
