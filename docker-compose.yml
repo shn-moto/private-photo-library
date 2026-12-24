@@ -116,6 +116,31 @@ services:
     # С GPU:  docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
     # Без GPU: docker compose up -d (CLIP/InsightFace работают на CPU)
 
+  # Hair-accurate cut-out for the document photo (BEN2 + ViTMatte, CPU). A container of
+  # its own because the job needs ~4 GB for half a minute; idle it takes a few MB.
+  # Not published: only the api calls it, http://matting:8090.
+  matting:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: smart_photo_matting
+    environment:
+      TZ: Europe/Warsaw
+      MALLOC_ARENA_MAX: 2
+    volumes:
+      - doc_models:/models  # ~330 MB in /models/matting, downloaded on the first start
+    restart: unless-stopped
+    mem_limit: 4600m
+    memswap_limit: 4600m
+    oom_score_adj: 1000  # if the host runs short, this one goes first, not the api
+    cpus: 8
+    command: python services/matting_service.py
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "2"
+
   # Cloudflared tunnel (named tunnel for static public domain)
   cloudflared:
     image: cloudflare/cloudflared:latest

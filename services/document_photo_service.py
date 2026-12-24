@@ -4,10 +4,11 @@ Pipeline: detect face on the ORIGINAL → segment person → crop to the spec
 geometry → resize to the output size → optionally composite on the spec
 background.
 
-Background replacement is OPT-IN (`remove_background`). The segmentation is
-always run, because the crown of the head is read off the mask, but applying it
-to the pixels costs thin strands of hair — so on an already-light, even
-background it is a downgrade, not an improvement.
+Background replacement is OPT-IN (`remove_background`). u2net is always run,
+because the crown of the head is read off its mask, but it sees the whole photo as
+320x320 and shaves the hair. The cut itself therefore comes from the matting
+service (BEN2 + ViTMatte, services/matting_service.py), which keeps single hairs;
+when that service cannot answer, the u2net mask is used and the report says so.
 
 Two things learned the hard way and encoded here:
 
@@ -26,8 +27,12 @@ produced visibly unnatural over-contrast.
 """
 
 import hashlib
+import json
+import os
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -45,6 +50,11 @@ U2NET_PATH = Path("/models/u2net.onnx")
 # Expensive, parameter-independent work (detection + segmentation) is cached so
 # that a dialogue turn like "усиль контраст" recomputes only the cheap part.
 _CACHE_TTL = 1800  # seconds
+_CACHE_MAX = 3  # photos; each holds the full-size pixels and mask, about 80 MB
+
+MATTING_URL = os.environ.get("MATTING_URL", "http://matting:8090")
+# Cloudflare cuts a request at 100 s, and the assistant's own calls need some of that.
+MATTING_TIMEOUT = 75
 
 
 class DocumentPhotoError(Exception):
@@ -59,6 +69,7 @@ class DocumentPhotoService:
         self._face_app = face_app
         self._lock = threading.Lock()
         self._cache: Dict[str, dict] = {}
+        self._matting_lock = threading.Lock()
 
     # ------------------------------------------------------------------ models
 
@@ -185,8 +196,82 @@ class DocumentPhotoService:
             "tilt_deg": float(np.degrees(np.arctan2(eye_r[1] - eye_l[1], eye_r[0] - eye_l[0]))),
             "det_score": float(face.det_score),
         }
+        for old in [k for k, v in list(self._cache.items()) if time.time() - v["at"] >= _CACHE_TTL]:
+            self._cache.pop(old, None)
+        while len(self._cache) >= _CACHE_MAX:
+            self._cache.pop(min(self._cache, key=lambda k: self._cache[k]["at"]), None)
         self._cache[key] = entry
         return entry
+
+    # ----------------------------------------------------------------- matting
+
+    def _fine_mask(self, e: dict, spec: dict) -> Optional[np.ndarray]:
+        """Hair-accurate mask of the whole photo, or None when the service cannot answer.
+
+        Only the part around the future frame is sent: the models see a fixed number of
+        pixels, so a tighter box means finer hair. Outside it the u2net mask stays.
+        """
+        with self._matting_lock:
+            if "fine" not in e:
+                x1, y1, x2, y2 = e["bbox"]
+                H, W = e["rgb"].shape[:2]
+                fh = (y2 - e["crown_y"]) / spec["head_ratio"]
+                fw = fh * spec["out_w"] / spec["out_h"]
+                # Room for hair above a crown that u2net put too low, and for a head tilt
+                spare = 0.06 + 0.5 * abs(np.sin(np.radians(e["tilt_deg"])))
+                cx = 0.7 * e["nose"][0] + 0.3 * e["eye"][0]
+                top = e["crown_y"] - fh * spec["crown_from_top"]
+                box = (int(max(0, cx - fw * (0.5 + spare))), int(max(0, top - fh * spare)),
+                       int(min(W, cx + fw * (0.5 + spare))), int(min(H, top + fh * (1 + spare))))
+                alpha = self._ask_matting(e["rgb"][box[1]:box[3], box[0]:box[2]])
+                if alpha is None:
+                    return None  # not cached: the next turn tries again
+                e["fine"] = (box, alpha)
+            box, alpha = e["fine"]
+        mask = e["mask"].copy()
+        # The same clamp as in _segment: near-certain values become exactly 0 or 1
+        mask[box[1]:box[3], box[0]:box[2]] = np.clip((alpha.astype(np.float32) / 255 - 0.02) / 0.96, 0, 1)
+        return mask
+
+    @staticmethod
+    def _ask_matting(rgb: np.ndarray) -> Optional[np.ndarray]:
+        start = time.time()
+        try:
+            ok, png = cv2.imencode(".png", rgb[:, :, ::-1], [cv2.IMWRITE_PNG_COMPRESSION, 1])
+            request = urllib.request.Request(f"{MATTING_URL}/matte", png.tobytes(),
+                                             {"Content-Type": "image/png"})
+            with urllib.request.urlopen(request, timeout=MATTING_TIMEOUT) as answer:
+                alpha = cv2.imdecode(np.frombuffer(answer.read(), np.uint8), cv2.IMREAD_GRAYSCALE)
+            if alpha is None or alpha.shape != rgb.shape[:2]:
+                raise ValueError("unexpected answer")
+        except urllib.error.HTTPError as ex:
+            try:
+                reason = json.loads(ex.read()).get("error")
+            except Exception:
+                reason = str(ex)
+            logger.warning(f"Matting service refused, using u2net: {reason}")
+            return None
+        except Exception as ex:
+            logger.warning(f"Matting service unavailable, using u2net: {ex!r}")
+            return None
+        logger.info(f"Matting done in {time.time() - start:.1f}s, crop {rgb.shape[1]}x{rgb.shape[0]}")
+        return alpha
+
+    @staticmethod
+    def _foreground(img: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+        """Colours of the person without the old background mixed into half-transparent hair.
+
+        Blur fusion (Forte, 2021), two passes. `img` 0..255, `alpha` HxWx1 in 0..1.
+        """
+        f = b = img
+        for r in (91, 7):
+            def blur(x):
+                return cv2.blur(x, (r, r)).reshape(x.shape)
+            share = blur(alpha)
+            mean_f = blur(f * alpha) / (share + 1e-5)
+            b = blur(b * (1 - alpha)) / (1 - share + 1e-5)
+            f = np.clip(mean_f + alpha * (img - alpha * mean_f - (1 - alpha) * b), 0, 255)
+        return f
 
     # -------------------------------------------------------------- correction
 
@@ -265,8 +350,8 @@ class DocumentPhotoService:
         fixed high value flattens natural shading and looks wrong.
 
         `remove_background` is off by default: the mask is needed for the crown
-        either way, but compositing on it shaves thin hair strands, so it is
-        applied only when asked for.
+        either way, but the replacement takes the matting service about 45 s on
+        the first turn, so it is done only when asked for.
         """
         spec = get_spec(profile)
         if not spec:
@@ -276,6 +361,10 @@ class DocumentPhotoService:
         rgb, mask = e["rgb"], e["mask"]
         x1, y1, x2, y2 = e["bbox"]
         eye, nose, crown = e["eye"], e["nose"], e["crown_y"]
+        fine = self._fine_mask(e, spec) if remove_background else None
+        if fine is not None:
+            mask = fine
+            crown = self._crown_y(mask, e["bbox"], nose)
         H, W = rgb.shape[:2]
         bg = np.array(spec["background_rgb"], dtype=np.float32)
 
@@ -334,6 +423,8 @@ class DocumentPhotoService:
 
         if remove_background:
             a = small_mask[..., None]
+            if fine is not None:
+                corrected = self._foreground(corrected.astype(np.float32), a)
             corrected = corrected * a + bg * (1 - a)
         out = np.clip(corrected, 0, 255).astype(np.uint8)
 
@@ -382,6 +473,7 @@ class DocumentPhotoService:
                 "light_unevenness_before": round(uneven_before, 3),
                 "tilt_deg": round(float(e["tilt_deg"]), 1),
                 "background_removed": bool(remove_background),
+                "hair_kept": bool(fine is not None),
                 "background_whiteness": round(bg_white, 3),
                 "background_spread": round(bg_spread, 1),
                 "background_even": bool(bg_spread < 10),
@@ -413,9 +505,11 @@ class DocumentPhotoService:
             w.append(f"голова наклонена на {report['tilt_deg']:+.1f}° — можно выровнять")
         if report["out_of_frame"]:
             w.append("кадр выходит за границы исходника — поля добиты фоном, проверьте край")
-        _swap = ("могу заменить фон на белый, если попросишь — но учти, что тонкие "
-                 "пряди волос при этом могут обрезаться")
-        if report.get("background_removed"):
+        _swap = "могу заменить фон на белый, если попросишь — волосы сохранятся, займёт около минуты"
+        if report.get("background_removed") and not report.get("hair_kept"):
+            w.append("точный вырез волос сейчас недоступен, фон заменён упрощённо и волосы могли "
+                     "пострадать — лучше повторить замену фона чуть позже")
+        elif report.get("background_removed"):
             if report.get("background_whiteness", 1) < 0.6:
                 w.append("фон заменён, но у края остаётся ореол — проверьте контур волос")
         elif not report.get("background_even", True):

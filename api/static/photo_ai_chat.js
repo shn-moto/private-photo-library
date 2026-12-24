@@ -522,7 +522,7 @@ window.PhotoAIChat = (function () {
         _sendBtn.disabled = true;
         // A document render loads the original, segments it and makes two model
         // calls — long enough that bare dots read as a hang.
-        var isDoc = /документ|MOS|побыт|паспорт|визу/i.test(text);
+        var isDoc = /документ|MOS|побыт|паспорт|визу|фон/i.test(text);
         _showDots(isDoc ? 'Обрабатываю фото — это занимает до минуты\u2026' : null);
 
         try {
