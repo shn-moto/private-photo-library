@@ -105,6 +105,9 @@ class FaceRepository:
         embedding_str = "[" + ",".join(map(str, embedding)) + "]"
         cosine_threshold = 1.0 - threshold
 
+        # The HNSW index returns at most hnsw.ef_search rows (40 by default), whatever LIMIT says
+        session.execute(text(f"SET LOCAL hnsw.ef_search = {max(100, min(1000, int(top_k * 1.2)))}"))
+
         # Note: embedding is interpolated directly because ::vector cast
         # conflicts with SQLAlchemy's :param syntax
         query = text(f"""

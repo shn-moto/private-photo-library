@@ -47,6 +47,7 @@ class IndexingService:
         self.image_processor = ImageProcessor(settings.IMAGE_MAX_SIZE)
         self.batch_size = settings.BATCH_SIZE_CLIP
 
+        self.clip_error: Optional[str] = None  # why there is no embedder
         # CLIP embedder - используем переданный или создаем новый
         if clip_embedder:
             self.clip_embedder = clip_embedder
@@ -58,6 +59,7 @@ class IndexingService:
             except Exception as e:
                 logger.error(f"Failed to initialize CLIP embedder: {e}")
                 self.clip_embedder = None
+                self.clip_error = str(e)
         else:
             self.clip_embedder = None
 
@@ -466,8 +468,8 @@ class IndexingService:
             {successful: кол-во успешных, failed: кол-во ошибок, skipped: пропущено}
         """
         if not self.clip_embedder:
-            logger.error("CLIP embedder не инициализирован!")
-            return {'successful': 0, 'failed': len(file_paths), 'skipped': 0}
+            # An error, not a result of zeros: a run that did nothing looked like a finished one
+            raise RuntimeError(f"No embedding model, nothing was indexed: {self.clip_error or 'not available'}")
 
         results = {'successful': 0, 'failed': 0, 'skipped': 0}
         total = len(file_paths)

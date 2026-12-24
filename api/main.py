@@ -14,6 +14,7 @@ from collections import OrderedDict
 from fastapi import FastAPI, Request, UploadFile, File, Query, Body, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from starlette.routing import Route
 from fastapi.responses import Response, JSONResponse, RedirectResponse, HTMLResponse
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
@@ -148,7 +149,8 @@ _AUTH_PUBLIC_PATHS = {
 }
 
 # Пути, заблокированные через Cloudflare tunnel (403 даже для авторизованных)
-_TUNNEL_BLOCKED_PATHS = {"/admin.html", "/geo_assign.html", "/duplicates.html"}
+_TUNNEL_BLOCKED_PATHS = {"/admin.html", "/geo_assign.html", "/duplicates.html",
+                         "/reindex", "/photos/move-to-trash"}
 _TUNNEL_BLOCKED_PREFIXES = (
     "/admin/", "/reindex/", "/faces/reindex", "/phash/reindex",
     "/phash/pending", "/phash/update", "/cleanup/", "/scan/", "/files/", "/geo/assign",
@@ -163,6 +165,10 @@ _TUNNEL_BLOCKED_METHODS = {
 
 # Sections that don't require permission check (always allowed)
 _PUBLIC_SECTIONS = frozenset({"auth", "health", "images"})
+
+# What a route missing from the list below needs: no user can hold it, so only an admin
+# (or the LAN) gets through. A new endpoint is closed until somebody maps it.
+_UNMAPPED_FUNCTION = "admin_only"
 
 # Route → function mapping: list of (http_method, path_regex, function_code)
 # Method "*" matches any HTTP method
@@ -181,8 +187,11 @@ _FUNCTION_ROUTES = [
     # Search
     ("POST", r"^/search/text$",                   "search.text"),
     ("POST", r"^/search/image$",                  "search.image"),
+    ("GET",  r"^/search/similar/\d+$",            "search.image"),
+    ("POST", r"^/search/person-clip$",            "search.text"),
 
     ("GET",  r"^/timeline/",                      "timeline.view"),
+    ("GET",  r"^/memories/",                      "timeline.view"),
 
     # Tags
     ("GET",  r"^/tags$",                          "tags.view"),
@@ -212,9 +221,11 @@ _FUNCTION_ROUTES = [
     ("POST", r"^/photo/\d+/rotate$",              "photos.rotate"),
     ("POST", r"^/photo/\d+/update$",              "photos.rotate"),
     ("POST", r"^/photos/delete$",                 "photos.delete"),
+    ("POST", r"^/photos/move-to-trash$",          "photos.delete"),
 
     # Faces
     ("GET",  r"^/faces/\d+/thumb$",               "faces.view"),
+    ("GET",  r"^/faces/stats$",                   "faces.view"),
     ("GET",  r"^/photo/\d+/faces$",               "faces.view"),
     ("POST", r"^/photo/\d+/faces/reindex$",       "faces.reindex"),
     ("POST", r"^/photo/\d+/faces/auto-assign$",   "faces.reindex"),
@@ -233,6 +244,8 @@ _FUNCTION_ROUTES = [
     ("GET",  r"^/persons",                        "persons.view"),
     ("POST", r"^/persons/\d+/",                   "persons.manage"),
     ("POST", r"^/persons$",                       "persons.manage"),
+    ("POST", r"^/persons/(relations|maintenance|auto-assign-all)", "persons.manage"),
+    ("DELETE", r"^/persons/relations/\d+$",       "persons.manage"),
     ("DELETE", r"^/persons/\d+$",                 "persons.manage"),
     ("PUT",  r"^/persons/\d+",                    "persons.manage"),
 
@@ -250,7 +263,7 @@ _FUNCTION_ROUTES = [
 
     ("POST", r"^/reindex/stop$",                  "admin_queue"),
     ("POST", r"^/faces/reindex/stop$",            "admin_queue"),
-    ("POST", r"^/reindex/",                       "indexing"),
+    ("POST", r"^/reindex(/|$)",                   "indexing"),
     ("GET",  r"^/reindex/",                       "indexing"),
     ("GET",  r"^/files/unindexed",                "indexing"),
     ("POST", r"^/cleanup/",                       "indexing"),
@@ -313,7 +326,8 @@ def _load_sections_cache():
 
 
 def _get_function_for_request(method: str, path: str) -> str | None:
-    """Map (method, path) → function_code. Returns None for static files/HTML pages."""
+    """Map (method, path) → function_code. Returns None for static files/HTML pages,
+    _UNMAPPED_FUNCTION for an API route the list does not know."""
     if path.startswith("/static/") or path.endswith(".html") or path == "/" or path == "/favicon.ico":
         return None
     # Short redirects handled before this point
@@ -323,6 +337,9 @@ def _get_function_for_request(method: str, path: str) -> str | None:
         if route_method == "*" or route_method == method:
             if pattern.search(path):
                 return func_code
+    # Mounts (pages, scripts, icons) have no path_regex match here: only real endpoints do
+    if any(isinstance(route, Route) and route.path_regex.match(path) for route in app.routes):
+        return _UNMAPPED_FUNCTION
     return None
 
 
@@ -832,6 +849,11 @@ album_service: Optional['AlbumService'] = None
 google_photos_service: Optional['GooglePhotosService'] = None
 
 
+# Loading: one at a time. Two requests that both miss the cache would load the model twice,
+# and two copies do not fit into the container's memory.
+_model_load_lock = threading.RLock()
+
+
 def _unload_clip_model(model_name: str) -> bool:
     """Выгрузить CLIP модель из памяти GPU и вернуть True если модель была загружена."""
     global clip_embedder, clip_embedders
@@ -876,13 +898,14 @@ def _reload_default_clip_model():
         return
     try:
         default_model = settings.CLIP_MODEL
-        if default_model in clip_embedders:
-            clip_embedder = clip_embedders[default_model]
-            logger.info(f"Восстановлена ссылка на модель по умолчанию: {default_model}")
-        else:
-            clip_embedder = CLIPEmbedder(default_model, settings.SEARCH_DEVICE)
-            clip_embedders[default_model] = clip_embedder
-            logger.info(f"Модель по умолчанию перезагружена: {default_model}")
+        with _model_load_lock:
+            if default_model in clip_embedders:
+                clip_embedder = clip_embedders[default_model]
+                logger.info(f"Восстановлена ссылка на модель по умолчанию: {default_model}")
+            else:
+                clip_embedder = CLIPEmbedder(default_model, settings.SEARCH_DEVICE)
+                clip_embedders[default_model] = clip_embedder
+                logger.info(f"Модель по умолчанию перезагружена: {default_model}")
     except Exception as e:
         logger.error(f"Не удалось перезагрузить модель по умолчанию: {e}", exc_info=True)
 
@@ -893,11 +916,12 @@ def _reload_clip_models(model_names: List[str]):
     if not HAS_CLIP:
         return
     for model_name in model_names:
-        if model_name in clip_embedders:
-            continue  # Already loaded
         try:
-            embedder = CLIPEmbedder(model_name, settings.SEARCH_DEVICE)
-            clip_embedders[model_name] = embedder
+            with _model_load_lock:
+                if model_name in clip_embedders:
+                    continue  # Already loaded
+                embedder = CLIPEmbedder(model_name, settings.SEARCH_DEVICE)
+                clip_embedders[model_name] = embedder
             if model_name == settings.CLIP_MODEL:
                 clip_embedder = embedder
             logger.info(f"CLIP модель перезагружена после индексации: {model_name}")
@@ -923,6 +947,33 @@ def _index_embedder(model_name: str):
     return None     # IndexingService loads one on settings.CLIP_DEVICE
 
 
+GPU_WAIT_SECONDS = 90
+
+
+def _load_index_embedder(model_name: str) -> 'CLIPEmbedder':
+    """The embedder for an indexing run; raises when there is none.
+
+    Other GPU users of this host leave the card only after they notice that photolib
+    indexes (they ask /admin/gpu/busy every 20 s): "out of memory" at the start is worth
+    waiting for."""
+    if not HAS_CLIP:
+        raise RuntimeError("CLIP is not available")
+    ready = _index_embedder(model_name)
+    if ready is not None:
+        return ready
+    give_up = time.time() + GPU_WAIT_SECONDS
+    while True:
+        try:
+            with _model_load_lock:
+                return CLIPEmbedder(model_name, settings.CLIP_DEVICE)
+        except Exception as e:
+            if "out of memory" not in str(e).lower() or time.time() > give_up or _index_all_state["stop_requested"]:
+                raise RuntimeError(f"Model {model_name} did not load, nothing was indexed: {e}") from e
+            logger.warning(f"No GPU memory for {model_name} yet, waiting for the other GPU users: {str(e)[:120]}")
+        _free_gpu()     # after the except block: the traceback held the half-loaded model
+        time.sleep(10)
+
+
 def _free_gpu():
     import gc
     gc.collect()
@@ -932,6 +983,12 @@ def _free_gpu():
             torch.cuda.empty_cache()
     except Exception:
         pass
+    try:
+        # glibc keeps what the run freed (0.3-0.5 GB measured): the container has 8 GB, no swap
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass    # not glibc
 
 
 # ── Idle unload: the search models (CPU) leave memory when not used ──
@@ -1899,9 +1956,12 @@ def get_clip_embedder(model_name: Optional[str] = None) -> 'CLIPEmbedder':
     
     # Загрузить новую модель
     try:
-        logger.info(f"Загрузка новой модели CLIP: {model_name}")
-        new_embedder = CLIPEmbedder(model_name, settings.SEARCH_DEVICE)
-        clip_embedders[model_name] = new_embedder
+        with _model_load_lock:
+            if model_name in clip_embedders:    # another request loaded it meanwhile
+                return clip_embedders[model_name]
+            logger.info(f"Загрузка новой модели CLIP: {model_name}")
+            new_embedder = CLIPEmbedder(model_name, settings.SEARCH_DEVICE)
+            clip_embedders[model_name] = new_embedder
         logger.info(f"Модель {model_name} загружена и закэширована")
         return new_embedder
     except Exception as e:
@@ -2008,13 +2068,23 @@ async def search_by_text(request: TextSearchRequest, fastapi_request: Request):
 
     Пример: {"query": "кошка на диване", "top_k": 10, "model": "SigLIP"}
     """
+    # include_hidden доступен только администраторам
+    include_hidden = request.include_hidden and getattr(fastapi_request.state, "is_admin", False)
+    t_start = time.perf_counter()
+    query = request.query
+    if request.translate and query.strip():
+        query = await translate_query(query)
+    # The model and the SQL take up to seconds: in a thread, or every other request waits
+    return await run_in_threadpool(_search_by_text, request, include_hidden, query,
+                                   time.perf_counter() - t_start)
+
+
+def _search_by_text(request: TextSearchRequest, include_hidden: bool, query: str, t_tr_done: float):
+    """/search/text after the translation: query is what the models get."""
+    translated = query if query != request.query else None
     try:
         import time as _time
-        t_start = _time.perf_counter()
-
-        # include_hidden доступен только администраторам
-        is_admin = getattr(fastapi_request.state, "is_admin", False)
-        include_hidden = request.include_hidden and is_admin
+        t_start = _time.perf_counter() - t_tr_done
 
         # Build geo_filters if bounds provided
         geo_filters = None
@@ -2052,18 +2122,6 @@ async def search_by_text(request: TextSearchRequest, fastapi_request: Request):
                 model=model_name,
                 has_more=len(results) == request.top_k
             )
-
-        # Перевести запрос на английский если включено
-        translated = None
-        if request.translate:
-            t_tr = _time.perf_counter()
-            query = await translate_query(request.query)
-            t_tr_done = _time.perf_counter() - t_tr
-            if query != request.query:
-                translated = query
-        else:
-            query = request.query
-            t_tr_done = 0.0
 
         # Мультимодельный поиск (RRF по всем загруженным моделям)
         if request.multi_model:
@@ -2156,7 +2214,7 @@ async def search_by_text(request: TextSearchRequest, fastapi_request: Request):
 
 
 @app.post("/search/image", response_model=TextSearchResponse)
-async def search_by_image(
+def search_by_image(
     request: Request,
     file: UploadFile = File(...),
     top_k: int = Query(100, ge=1, le=200),
@@ -2178,7 +2236,7 @@ async def search_by_image(
         import numpy as np
 
         # Прочитать загруженный файл
-        contents = await file.read()
+        contents = file.file.read()
         from services.clip_embedder import upright_rgb
         image_array = np.array(upright_rgb(Image.open(io.BytesIO(contents))))
 
@@ -2217,7 +2275,7 @@ async def search_by_image(
 
 
 @app.get("/search/similar/{image_id}", response_model=TextSearchResponse)
-async def search_similar_by_id(
+def search_similar_by_id(
     image_id: int,
     request: Request,
     top_k: int = Query(50, ge=1, le=200),
@@ -2262,23 +2320,27 @@ async def search_similar_by_id(
         # table name (_HIDDEN_SUBQUERY uses photo_index.image_id), and an alias
         # hides that name - every non-admin call failed with "invalid reference
         # to FROM-clause entry for table photo_index".
+        # The vector must reach ORDER BY as a scalar subquery: joined in as a row source it
+        # kept the planner off the HNSW index, and every call read the whole table (3-4 s).
+        ref = f"(SELECT r.{embedding_col} FROM photo_index r WHERE r.image_id = :ref_id)"
+        _set_ef_search(session, top_k)
+        # Few photos carry a tag: compare with all of them (+ 0 = not by the index, which
+        # lost 14 of 50 when the tagged photos lie far from this one)
+        exact = "+ 0" if parsed_tag_ids else ""
         query = sa_text(f"""
             SELECT
                 photo_index.image_id, photo_index.file_path, photo_index.file_name,
                 photo_index.file_format, photo_index.latitude, photo_index.longitude,
                 photo_index.photo_date, photo_index.exif_data,
-                1 - (photo_index.{embedding_col} <=> ref.emb) AS similarity
+                1 - (photo_index.{embedding_col} <=> {ref}) AS similarity
             FROM photo_index
-            CROSS JOIN (
-                SELECT r.{embedding_col} AS emb FROM photo_index r WHERE r.image_id = :ref_id
-            ) ref
             WHERE photo_index.{embedding_col} IS NOT NULL
               AND photo_index.image_id != :ref_id
-              AND 1 - (photo_index.{embedding_col} <=> ref.emb) >= :threshold
+              AND 1 - (photo_index.{embedding_col} <=> {ref}) >= :threshold
               {hidden_filter}
               {tag_filter}
               {exclude_filter}
-            ORDER BY photo_index.{embedding_col} <=> ref.emb
+            ORDER BY (photo_index.{embedding_col} <=> {ref}) {exact}
             LIMIT :top_k
         """)
 
@@ -3996,7 +4058,7 @@ def _run_reindex(model_name: Optional[str] = None, file_list: Optional[List[str]
             logger.info(f"Выгружены модели {other_models} перед индексацией, освобождена VRAM")
 
         # indexing has a GPU copy of its own; the search copy stays on the CPU
-        embedder_to_use = _index_embedder(target_model)
+        embedder_to_use = _load_index_embedder(target_model)
 
         indexing_service = IndexingService(model_name=model_name, clip_embedder=embedder_to_use)
         active_indexing_service = indexing_service  # Сохраняем ссылку для /reindex/status
@@ -4406,7 +4468,7 @@ async def reindex_files(
                 logger.info(f"Выгружены модели {other_models} перед индексацией, освобождена VRAM")
 
             # indexing has a GPU copy of its own; the search copy stays on the CPU
-            embedder_to_use = _index_embedder(target_model)
+            embedder_to_use = _load_index_embedder(target_model)
 
             indexing_service = IndexingService(model_name=model_name, clip_embedder=embedder_to_use)
             active_indexing_service = indexing_service
@@ -4980,7 +5042,7 @@ async def get_map_stats():
 
 
 @app.post("/map/clusters")
-async def get_map_clusters(request: MapClusterRequest, fastapi_request: Request):
+def get_map_clusters(request: MapClusterRequest, fastapi_request: Request):
     """
     Получить кластеры фотографий для карты.
 
@@ -5097,16 +5159,6 @@ async def get_map_clusters(request: MapClusterRequest, fastapi_request: Request)
             clip_ids = request.clip_image_ids
             filters.append(PhotoIndex.image_id.in_(clip_ids))
         elif request.clip_query:
-            # When person filter active: get person's photos first, then CLIP ranks within them
-            person_candidate_ids = None
-            if request.person_ids:
-                from models.data_models import Face as FaceModel2
-                person_photo_q = session.query(FaceModel2.image_id).filter(
-                    FaceModel2.person_id.in_(request.person_ids)
-                ).distinct()
-                person_candidate_ids = [row[0] for row in person_photo_q.all()]
-                logger.info(f"[CLUSTERS] Person {request.person_ids} has {len(person_candidate_ids)} photos, CLIP will search within them")
-
             # Pass geo bounds to CLIP search when not searching globally
             geo_for_clip = None
             is_global = (request.min_lat <= -80 and request.max_lat >= 80
@@ -5123,8 +5175,14 @@ async def get_map_clusters(request: MapClusterRequest, fastapi_request: Request)
             clip_ids, _, _, _ = clip_search_image_ids(
                 request.clip_query, top_k=500, threshold=0.01,
                 rrf_cutoff=0.35,
-                candidate_ids=person_candidate_ids,
-                geo_filters=geo_for_clip
+                geo_filters=geo_for_clip,
+                # the same filters as below: applied only afterwards, they left whatever
+                # happened to be among the best 500 of the whole archive
+                formats=request.formats,
+                person_ids=request.person_ids, person_mode=request.person_mode,
+                date_from=request.date_from, date_to=request.date_to,
+                tag_ids=request.tag_ids, exclude_tag_ids=request.exclude_tag_ids,
+                include_hidden=is_admin
             )
             if clip_ids:
                 filters.append(PhotoIndex.image_id.in_(clip_ids))
@@ -5279,7 +5337,7 @@ def get_photo_location(image_id: int):
 
 
 @app.get("/map/photos")
-async def get_map_photos(
+def get_map_photos(
     fastapi_request: Request,
     min_lat: float = Query(..., description="Минимальная широта"),
     max_lat: float = Query(..., description="Максимальная широта"),
@@ -5397,20 +5455,18 @@ async def get_map_photos(
             if clip_match_ids:
                 filters.append(PhotoIndex.image_id.in_(clip_match_ids))
         elif clip_query:
-            # When person filter active: CLIP searches within person's photos only
-            person_candidate_ids = None
-            if person_ids:
-                from models.data_models import Face as FaceModel3
-                pid_list2 = [int(p.strip()) for p in person_ids.split(',') if p.strip()]
-                if pid_list2:
-                    person_photo_q = session.query(FaceModel3.image_id).filter(
-                        FaceModel3.person_id.in_(pid_list2)
-                    ).distinct()
-                    person_candidate_ids = [row[0] for row in person_photo_q.all()]
+            def _ids(value: Optional[str]) -> Optional[List[int]]:
+                return [int(x) for x in value.split(',') if x.strip()] if value else None
+
             clip_match_ids, _, _, _ = clip_search_image_ids(
                 clip_query, top_k=500, threshold=0.01,
                 rrf_cutoff=0.35,
-                candidate_ids=person_candidate_ids
+                geo_filters={'min_lat': min_lat, 'max_lat': max_lat, 'min_lon': min_lon, 'max_lon': max_lon},
+                formats=[f.strip() for f in formats.split(',')] if formats else None,
+                person_ids=_ids(person_ids), person_mode=person_mode,
+                date_from=date_from, date_to=date_to,
+                tag_ids=_ids(tag_ids), exclude_tag_ids=_ids(exclude_tag_ids),
+                include_hidden=is_admin
             )
             if clip_match_ids:
                 filters.append(PhotoIndex.image_id.in_(clip_match_ids))
@@ -5492,6 +5548,13 @@ async def search_in_area(
     Текстовый поиск в пределах географической области.
     Комбинирует CLIP поиск с географической фильтрацией.
     """
+    query_text = await translate_query(request.query) if request.translate else request.query
+    return await run_in_threadpool(_search_in_area, request, query_text, min_lat, max_lat, min_lon, max_lon,
+                                   getattr(fastapi_request.state, 'is_admin', True))
+
+
+def _search_in_area(request: TextSearchRequest, query_text: str, min_lat: float, max_lat: float,
+                    min_lon: float, max_lon: float, include_hidden: bool):
     if not db_manager:
         raise HTTPException(status_code=503, detail="Сервис не инициализирован")
 
@@ -5502,13 +5565,7 @@ async def search_in_area(
         # Получить embedder
         embedder = get_clip_embedder(request.model)
 
-        # Перевести запрос
-        translated = None
-        query_text = request.query
-        if request.translate:
-            query_text = await translate_query(request.query)
-            if query_text != request.query:
-                translated = query_text
+        translated = query_text if query_text != request.query else None
 
         # Получить эмбиддинг
         text_embedding = embedder.embed_text(query_text)
@@ -5541,7 +5598,7 @@ async def search_in_area(
                   AND latitude >= :min_lat AND latitude <= :max_lat
                   AND longitude >= :min_lon AND longitude <= :max_lon
                   AND 1 - ({embedding_column} <=> '{embedding_str}'::vector) >= :threshold
-                  {_build_hidden_filter_sql(getattr(fastapi_request.state, 'is_admin', True))}
+                  {_build_hidden_filter_sql(include_hidden)}
                   {_build_tag_filter_sql(request.tag_ids)}
                   {_build_tag_exclude_filter_sql(request.exclude_tag_ids)}
                   {_build_person_filter_sql(request.person_ids, request.person_mode)}
@@ -5603,22 +5660,23 @@ def get_face_indexer() -> 'FaceIndexingService':
     if not HAS_FACE_DETECTOR:
         raise HTTPException(status_code=503, detail="Face detection не доступен")
 
-    if face_indexer is None:
-        # Создаем face_embedder если еще не создан (переиспользуем между запросами)
-        if face_embedder is None:
-            from services.face_embedder import FaceEmbedder
-            face_embedder = FaceEmbedder(device=settings.SEARCH_DEVICE)
-            logger.info(f"Face embedder инициализирован (device={settings.SEARCH_DEVICE})")
+    with _model_load_lock:
+        if face_indexer is None:
+            # Создаем face_embedder если еще не создан (переиспользуем между запросами)
+            if face_embedder is None:
+                from services.face_embedder import FaceEmbedder
+                face_embedder = FaceEmbedder(device=settings.SEARCH_DEVICE)
+                logger.info(f"Face embedder инициализирован (device={settings.SEARCH_DEVICE})")
         
-        # Передаем face_embedder в FaceIndexingService для переиспользования
-        face_indexer = FaceIndexingService(
-            db_manager.get_session,
-            device=settings.SEARCH_DEVICE,
-            face_embedder=face_embedder
-        )
-        logger.info("Face indexer инициализирован (переиспользует face_embedder)")
+            # Передаем face_embedder в FaceIndexingService для переиспользования
+            face_indexer = FaceIndexingService(
+                db_manager.get_session,
+                device=settings.SEARCH_DEVICE,
+                face_embedder=face_embedder
+            )
+            logger.info("Face indexer инициализирован (переиспользует face_embedder)")
 
-    return face_indexer
+        return face_indexer
 
 
 # Состояние фоновой индексации лиц
@@ -6043,7 +6101,7 @@ def get_face_thumbnail(face_id: int):
 
 
 @app.post("/search/face")
-async def search_by_face(
+def search_by_face(
     file: UploadFile = File(...),
     top_k: int = Query(10, ge=1, le=100),
     similarity_threshold: float = Query(0.5, ge=0, le=1)
@@ -6063,7 +6121,7 @@ async def search_by_face(
         import numpy as np
 
         # Прочитать загруженный файл
-        contents = await file.read()
+        contents = file.file.read()
         image = Image.open(io.BytesIO(contents)).convert('RGB')
         image_array = np.array(image)
 
@@ -6114,7 +6172,7 @@ async def search_by_face(
 
 
 @app.post("/search/face/by_id/{face_id}")
-async def search_by_face_id(
+def search_by_face_id(
     face_id: int,
     top_k: int = Query(10, ge=1, le=100),
     similarity_threshold: float = Query(0.5, ge=0, le=1)
@@ -6621,13 +6679,16 @@ async def auto_assign_faces_to_person(
 
 
 @app.post("/persons/maintenance/recalculate-covers")
-async def recalculate_person_covers():
+async def recalculate_person_covers(fastapi_request: Request):
     """
     Пересчитать cover_face_id для всех персон на основе лучшего det_score.
 
     Это административный метод для исправления cover_face_id, которые
     могли быть установлены на лица с низким качеством.
     """
+    if not getattr(fastapi_request.state, "is_admin", False):
+        raise HTTPException(status_code=403, detail="Только для администраторов")
+
     if not HAS_FACE_DETECTOR or not person_service:
         raise HTTPException(status_code=503, detail="Person service не доступен")
 
@@ -6743,8 +6804,11 @@ async def auto_assign_all_status():
 
 
 @app.post("/persons/auto-assign-all/stop")
-async def stop_auto_assign_all():
+async def stop_auto_assign_all(fastapi_request: Request):
     """Остановить авто-привязку лиц (текущий person завершится, остальные отменяются)."""
+    if not getattr(fastapi_request.state, "is_admin", False):
+        raise HTTPException(status_code=403, detail="Только для администраторов")
+
     if not _auto_assign_all_state["running"]:
         raise HTTPException(status_code=409, detail="Auto-assign не запущен")
     _auto_assign_all_state["stop_requested"] = True
@@ -6771,6 +6835,12 @@ async def search_person_with_clip(request: PersonClipSearchRequest, fastapi_requ
 
     Пример: {"person_id": 5, "query": "в горах"} - найти фото Ольги в горах
     """
+    query_text = await translate_query(request.query) if request.translate else request.query
+    return await run_in_threadpool(_search_person_with_clip, request, query_text,
+                                   getattr(fastapi_request.state, "is_admin", False))
+
+
+def _search_person_with_clip(request: PersonClipSearchRequest, query_text: str, include_hidden: bool):
     if not HAS_FACE_DETECTOR or not person_service:
         raise HTTPException(status_code=503, detail="Person service не доступен")
 
@@ -6787,13 +6857,7 @@ async def search_person_with_clip(request: PersonClipSearchRequest, fastapi_requ
         # Получить embedder
         embedder = get_clip_embedder(request.model)
 
-        # Перевести запрос
-        translated = None
-        query_text = request.query
-        if request.translate:
-            query_text = await translate_query(request.query)
-            if query_text != request.query:
-                translated = query_text
+        translated = query_text if query_text != request.query else None
 
         # Получить CLIP эмбиддинг
         text_embedding = embedder.embed_text(query_text)
@@ -6836,7 +6900,7 @@ async def search_person_with_clip(request: PersonClipSearchRequest, fastapi_requ
                 FROM photo_index
                 WHERE {embedding_column} IS NOT NULL
                   AND image_id IN ({image_ids_str})
-                  {_build_hidden_filter_sql(getattr(fastapi_request.state, "is_admin", False))}
+                  {_build_hidden_filter_sql(include_hidden)}
                 ORDER BY {embedding_column} <=> '{embedding_str}'::vector
                 LIMIT :top_k
             """)
@@ -7746,6 +7810,7 @@ _index_all_state = {
     "current_task": None,       # "clip:SigLIP", "faces", "phash", "cache_warm"
     "queue": [],                # remaining tasks
     "completed": [],            # done tasks
+    "failed": [],               # tasks that ended with an error: {"task", "error"}
     "started_at": None,
     "finished_at": None,
     "error": None,
@@ -7774,6 +7839,7 @@ def _run_index_all(models: List[str], include_faces: bool, include_phash: bool,
         "current_task": None,
         "queue": list(queue),
         "completed": [],
+        "failed": [],
         "started_at": datetime.datetime.now().isoformat(),
         "finished_at": None,
         "error": None,
@@ -7810,13 +7876,16 @@ def _run_index_all(models: List[str], include_faces: bool, include_phash: bool,
 
             logger.info(f"Index All: starting task '{task}'")
 
+            error = None
             try:
                 if task.startswith("clip:"):
                     model_name = task.split(":", 1)[1]
                     # skip_reload=True — не перезагружать модели между задачами очереди
                     _run_reindex(model_name, file_list=discovered_files, skip_reload=True)
+                    error = _reindex_state["error"]     # it reports there, it does not raise
                 elif task == "faces":
                     _run_face_reindex(skip_indexed=True, batch_size=8)
+                    error = _face_reindex_state["error"]
                 elif task == "phash":
                     # pHash - вызываем синхронно
                     from services.phash_service import PHashService
@@ -7826,8 +7895,6 @@ def _run_index_all(models: List[str], include_faces: bool, include_phash: bool,
                     _phash_reindex_state["computed"] = 0
                     _phash_reindex_state["failed"] = 0
 
-                    service = PHashService(db_manager.get_session)
-
                     def on_progress(computed, failed, total, speed, eta):
                         _phash_reindex_state["computed"] = computed
                         _phash_reindex_state["failed"] = failed
@@ -7835,14 +7902,20 @@ def _run_index_all(models: List[str], include_faces: bool, include_phash: bool,
                         _phash_reindex_state["speed"] = round(speed, 1)
                         _phash_reindex_state["eta_seconds"] = int(eta)
 
-                    result = service.reindex(
-                        batch_size=500,
-                        progress_callback=on_progress,
-                        stop_flag=lambda: _index_all_state["stop_requested"] or _phash_reindex_state["stop_requested"]
-                    )
-                    _phash_reindex_state["total"] = result.get("total", 0)
-                    _phash_reindex_state["computed"] = result.get("computed", 0)
-                    _phash_reindex_state["running"] = False
+                    try:
+                        result = PHashService(db_manager.get_session).reindex(
+                            batch_size=500,
+                            progress_callback=on_progress,
+                            stop_flag=lambda: _index_all_state["stop_requested"] or _phash_reindex_state["stop_requested"]
+                        )
+                        _phash_reindex_state["total"] = result.get("total", 0)
+                        _phash_reindex_state["computed"] = result.get("computed", 0)
+                    except Exception as e:
+                        _phash_reindex_state["error"] = str(e)
+                        raise
+                    finally:
+                        # left True, it blocked every later run until a restart
+                        _phash_reindex_state["running"] = False
                 elif task == "cache_warm":
                     # Cache warm - вызываем синхронно
                     from models.data_models import PhotoIndex
@@ -7859,9 +7932,13 @@ def _run_index_all(models: List[str], include_faces: bool, include_phash: bool,
                         logger.info("Cache warm: no photos to process")
             except Exception as e:
                 logger.error(f"Index All: task '{task}' failed: {e}", exc_info=True)
+                error = str(e) or type(e).__name__
                 # Продолжаем со следующей задачей, не прерываем очередь
 
-            _index_all_state["completed"].append(task)
+            if error:
+                _index_all_state["failed"].append({"task": task, "error": str(error)[:300]})
+            else:
+                _index_all_state["completed"].append(task)
 
     except Exception as e:
         _index_all_state["error"] = str(e)

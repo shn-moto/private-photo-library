@@ -1221,14 +1221,6 @@
                     requestBody.person_ids = selectedPersonIds;
                     requestBody.person_mode = personMode;
                 }
-                if (activeClipImageIds) {
-                    // Cached IDs from previous search — fast, no re-search
-                    requestBody.clip_image_ids = activeClipImageIds;
-                } else if (activeClipSearch) {
-                    // First search — send query, will get IDs back
-                    requestBody.clip_query = activeClipSearch;
-                    requestBody.original_query = activeOriginalQuery;
-                }
                 const _tagIds = new Set([
                     ...(mapTagFilter ? mapTagFilter.getSelectedIds() : []),
                     ...(mobileMapTagFilter ? mobileMapTagFilter.getSelectedIds() : [])
@@ -1241,6 +1233,20 @@
                 // Remove conflicts: if a tag is included, don't exclude it
                 _tagIds.forEach(id => _excTagIds.delete(id));
                 if (_excTagIds.size > 0) requestBody.exclude_tag_ids = [..._excTagIds];
+
+                // The found IDs already obey the filters and the area of their search:
+                // reuse them on scroll/zoom only while both still hold
+                const clipKey = JSON.stringify([activeClipSearch, dateFrom, dateTo, requestBody.formats,
+                    requestBody.person_ids, requestBody.person_mode, requestBody.tag_ids, requestBody.exclude_tag_ids]);
+                if (activeClipImageIds && activeClipImageIds.length && activeClipScope && activeClipScope.key === clipKey
+                        && _boundsInside(reqBounds, activeClipScope.bounds)) {
+                    requestBody.clip_image_ids = activeClipImageIds;
+                } else if (activeClipSearch) {
+                    // First search — send query, will get IDs back
+                    activeClipImageIds = null;
+                    requestBody.clip_query = activeClipSearch;
+                    requestBody.original_query = activeOriginalQuery;
+                }
 
                 const response = await fetch('/map/clusters', {
                     method: 'POST',
@@ -1259,6 +1265,7 @@
                 // Cache CLIP image IDs from first search
                 if (data.clip_image_ids && !activeClipImageIds) {
                     activeClipImageIds = data.clip_image_ids;
+                    activeClipScope = { key: clipKey, bounds: reqBounds };
                     console.log(`Cached ${activeClipImageIds.length} CLIP image IDs`);
                 }
 
@@ -1574,6 +1581,7 @@
             if (activeClipImageIds) {
                 // Pass cached IDs to results page (no re-search needed)
                 params.set('clip_image_ids', activeClipImageIds.join(','));
+                if (activeClipSearch) params.set('clip_query', activeClipSearch); // for a changed tag filter
                 if (activeOriginalQuery) params.set('original_query', activeOriginalQuery);
             } else if (activeClipSearch) {
                 params.set('clip_query', activeClipSearch);
@@ -2147,6 +2155,14 @@
         let activeClipSearch = null;   // optimized English CLIP query
         let activeOriginalQuery = null; // original user query (for display)
         let activeClipImageIds = null; // cached image IDs from first CLIP search (reused on scroll/zoom)
+        let activeClipScope = null;    // the filters and the area those IDs were searched with
+
+        function _boundsInside(inner, outer) {
+            // -80/80 and -170/170 count as the whole world on the server, too
+            const world = outer.min_lat <= -80 && outer.max_lat >= 80 && outer.min_lon <= -170 && outer.max_lon >= 170;
+            return world || (inner.min_lat >= outer.min_lat && inner.max_lat <= outer.max_lat
+                && inner.min_lon >= outer.min_lon && inner.max_lon <= outer.max_lon);
+        }
 
         async function _prepareClipSearch(rawQuery) {
             // Optimize prompt for CLIP via Puter.js AI (LLM gets original, outputs English)

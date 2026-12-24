@@ -2357,6 +2357,15 @@ Removed dead code from `models/data_models.py`: unused `UUID`/`uuid` imports; du
 - **Decode ahead**: the next batch is decoded while the GPU works (`CLIPEmbedder.prefetch`). HEIC decodes at ~10/s on 8 threads, that is the ceiling, not the GPU. Photos are reduced to >= 896 px (JPEG draft, RAW half size) before the model's own resize to 448.
 - **Postgres**: `shared_buffers` 2 GB, `maintenance_work_mem` 1 GB, `shm_size` 2 GB for the parallel HNSW build (docker-compose.yml). Migration: `sql/migrate_add_mistral.sql`.
 
+### Fixes after a code review (Dec 24, 2026)
+
+- **Rights fail closed**: an API route missing from `_FUNCTION_ROUTES` is admin-only (`_UNMAPPED_FUNCTION`). A new endpoint for ordinary users needs a rule there, `tests/test_api_guards.py` fails without one. `/photos/move-to-trash` and `/reindex` used to be open to any user; both are also closed through the tunnel.
+- **Indexing reports failures**: `_load_index_embedder()` waits up to `GPU_WAIT_SECONDS` (90) for GPU memory taken by others, then raises. A failed queue task goes to `failed` in `/admin/index-all/status` and is red on the admin page. Before, "CUDA out of memory" ended as "done, 0 photos".
+- **Event loop**: slow searches run in the thread pool, so `/health` answers in ms while they work. Models are therefore used from several threads: locks in `clip_embedder`, `face_embedder` and `_model_load_lock`. Do not call a model straight from an `async def`.
+- **Similar photos** use the HNSW index (3.4 s -> 0.05 s): the query vector must be a scalar subquery, a join makes Postgres scan the table. With a tag filter the comparison is exact (`+ 0` in ORDER BY): the index lost 14 of 50 results there.
+- **Map search** applies date, format and person filters before taking the best 500, and the page reuses found ids only for the same filters inside the same area.
+- **Memory**: the api container has 8 GB and no swap. `malloc_trim` runs when indexing frees its models (0.3-0.5 GB). Never run tests against the live api: an OOM kill also breaks the tunnel.
+
 ## Not Implemented
 
 - Video file indexing — detected and skipped

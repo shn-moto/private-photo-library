@@ -1,6 +1,7 @@
 """CLIP эмбеддинги используя HuggingFace transformers"""
 
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import List, Union, Optional
@@ -161,6 +162,10 @@ class CLIPEmbedder:
         self.model_name = model_name
         # 8 threads for all decoding: batches queue up, they never take every core of the host
         self._decoders = ThreadPoolExecutor(max_workers=8, thread_name_prefix="decode")
+        # Requests come from several threads. The tokenizer cannot be shared by two calls, and
+        # one picture at a time bounds the memory. Two locks: a text never waits for a picture.
+        self._text_lock = threading.Lock()
+        self._image_lock = threading.Lock()
         self._ahead = {}  # files of a batch -> its pictures being decoded, see prefetch()
         self.gpu_memory_gb: float = 0.0  # памяти занято этой моделью на GPU (delta при загрузке)
 
@@ -235,13 +240,14 @@ class CLIPEmbedder:
 
     def _image_features(self, inputs) -> np.ndarray:
         """Unit vectors of prepared images, one row each."""
-        if self._is_mistral:
-            if self.device == "cpu":
-                self.model.vision_model.float()
-            outputs = self.model.get_image_features(inputs["pixel_values"])
-        else:
-            outputs = self.model.get_image_features(**inputs.to(self.device))
-        return self._unit_rows(outputs)
+        with self._image_lock:
+            if self._is_mistral:
+                if self.device == "cpu":
+                    self.model.vision_model.float()
+                outputs = self.model.get_image_features(inputs["pixel_values"])
+            else:
+                outputs = self.model.get_image_features(**inputs.to(self.device))
+            return self._unit_rows(outputs)
 
     @staticmethod
     def _unit_rows(outputs) -> np.ndarray:
@@ -393,7 +399,8 @@ class CLIPEmbedder:
     def embed_text(self, text: str) -> Optional[np.ndarray]:
         """Получить эмбеддинг текста"""
         try:
-            return self._text_features([text])[0]
+            with self._text_lock:
+                return self._text_features([text])[0]
         except Exception as e:
             logger.error(f"Ошибка эмбеддинга текста: {e}")
             return None
@@ -402,7 +409,8 @@ class CLIPEmbedder:
     def embed_texts_batch(self, texts: List[str]) -> List[Optional[np.ndarray]]:
         """Получить эмбеддинги для списка текстов"""
         try:
-            return list(self._text_features(texts))
+            with self._text_lock:
+                return list(self._text_features(texts))
         except Exception as e:
             logger.error(f"Ошибка батча текстовых эмбеддингов: {e}")
             return [None] * len(texts)

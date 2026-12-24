@@ -2059,7 +2059,9 @@
 
                     // Queue visualization
                     const queueContainer = document.getElementById('queueContainer');
-                    const allTasks = [...(data.completed || []), data.current_task, ...(data.queue || [])].filter(Boolean);
+                    const failedTasks = Object.fromEntries((data.failed || []).map(f => [f.task, f.error]));
+                    const failedItem = t => `<span class="queue-item" style="color:#f87171;" title="${failedTasks[t].replace(/[&"<>]/g, c => '&#' + c.charCodeAt(0) + ';')}">&#10007; ${taskLabel(t)}</span>`;
+                    const allTasks = [...(data.completed || []), ...Object.keys(failedTasks), data.current_task, ...(data.queue || [])].filter(Boolean);
 
                     if (data.running && allTasks.length > 0) {
                         queueContainer.style.display = 'flex';
@@ -2075,12 +2077,14 @@
                                     icon = '&#9658; ';
                                 }
                                 const arrow = i < allTasks.length - 1 ? '<span class="queue-arrow">&#8594;</span>' : '';
+                                if (failedTasks[task]) return failedItem(task) + arrow;
                                 return `<span class="queue-item ${cls}">${icon}${taskLabel(task)}</span>${arrow}`;
                             }).join('');
-                    } else if (!data.running && (data.completed || []).length > 0 && data.finished_at) {
+                    } else if (!data.running && (data.completed || []).length + (data.failed || []).length > 0 && data.finished_at) {
                         queueContainer.style.display = 'flex';
                         queueContainer.innerHTML = '<span class="queue-label">Done:</span>' +
-                            (data.completed || []).map(t => `<span class="queue-item completed">&#10003; ${taskLabel(t)}</span>`).join('');
+                            (data.completed || []).map(t => `<span class="queue-item completed">&#10003; ${taskLabel(t)}</span>`).join('') +
+                            Object.keys(failedTasks).map(failedItem).join('');
                     } else {
                         queueContainer.style.display = 'none';
                     }

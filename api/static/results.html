@@ -1268,12 +1268,6 @@
                     params.set('person_ids', personIds);
                     params.set('person_mode', personModeParam);
                 }
-                if (clipImageIds) {
-                    params.set('clip_image_ids', clipImageIds);
-                } else if (clipQuery) {
-                    params.set('clip_query', clipQuery);
-                }
-
                 const tagIds = new Set([
                     ...urlTagIds,
                     ...(resultsTagFilter ? resultsTagFilter.getSelectedIds() : []),
@@ -1287,6 +1281,15 @@
                 ]);
                 tagIds.forEach(id => excTagIds.delete(id));
                 if (excTagIds.size > 0) params.set('exclude_tag_ids', [...excTagIds].join(','));
+
+                // The IDs from the map were found with the map's tags: other tags need a new search
+                const mapTags = tagIds.size === new Set(urlTagIds).size
+                    && excTagIds.size === new Set(urlExcludeTagIds).size;
+                if (clipImageIds && (mapTags || !clipQuery)) {
+                    params.set('clip_image_ids', clipImageIds);
+                } else if (clipQuery) {
+                    params.set('clip_query', clipQuery);
+                }
 
                 const response = await fetch(`/map/photos?${params}`);
                 const data = await response.json();

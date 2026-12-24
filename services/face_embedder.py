@@ -6,6 +6,7 @@ from typing import List, Optional, Union, Tuple
 from PIL import Image
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+import threading
 import time
 
 from loguru import logger
@@ -68,6 +69,8 @@ class FaceEmbedder:
 
         self.device = device
         self.min_det_score = min_det_score or self.MIN_DET_SCORE
+        # A single call may change the shared detector's threshold and input size for itself
+        self._single_lock = threading.Lock()
 
         # Setup execution providers based on device
         if device == "cuda":
@@ -282,7 +285,8 @@ class FaceEmbedder:
             List of FaceResult objects
         """
         img_np = self._load_image(image)
-        result = self._process_single_image(img_np, min_det_score=min_det_score, det_size=det_size)
+        with self._single_lock:
+            result = self._process_single_image(img_np, min_det_score=min_det_score, det_size=det_size)
         # Single-image callers keep the plain-list contract; failure reads as no faces here.
         return result if result is not None else []
 
