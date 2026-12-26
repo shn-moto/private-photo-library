@@ -624,6 +624,26 @@
             border-top: 1px solid #555;
         }
 
+        /* Album and place filters */
+        .filter-select {
+            background: #0f3460;
+            color: #eee;
+            border: 1px solid #2a3a6e;
+            border-radius: 8px;
+            padding: 6px 8px;
+            font-size: 13px;
+            max-width: 260px;
+        }
+
+        .filter-select.active {
+            border-color: #e94560;
+        }
+
+        .folder-item.all-folders .folder-path {
+            font-size: 13px;
+            font-weight: 600;
+        }
+
         /* Responsive */
         @media (max-width: 900px) {
             .main-container {
@@ -671,6 +691,19 @@
                 <input type="checkbox" class="format-filter" value="nef" checked>
                 NEF
             </label>
+        </div>
+
+        <div class="filters">
+            <div id="tagFilterContainer"></div>
+            <select id="albumFilter" class="filter-select" title="Альбом: в скобках число фото без места">
+                <option value="">Альбом: любой</option>
+            </select>
+            <select id="placeFilter" class="filter-select" title="Какие фото без места показывать">
+                <option value="">Без места: все</option>
+                <option value="true">Африка (0,0)</option>
+                <option value="false">Координат нет</option>
+            </select>
+            <button id="resetFiltersBtn" class="btn btn-secondary" style="display: none; padding: 6px 10px; font-size: 13px;">Сбросить</button>
         </div>
 
         <div class="toolbar-section">
@@ -781,6 +814,7 @@
 
     <!-- Leaflet JS -->
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="/tag_filter.js"></script>
 
     <script>
         // State
@@ -794,6 +828,11 @@
         let marker = null;
         let allFolders = [];  // All folders from API
         let selectedFormats = null;  // null = all formats
+        const ALL_FOLDERS = '*';     // the row "Все папки": everything under the filters
+        let tagFilter = null;
+        let foldersRequest = 0;      // number of the last request: an older answer is dropped
+        let albumsRequest = 0;
+        let photosRequest = 0;
 
         // Infinite scroll state (photos grid)
         const FOLDER_PAGE_SIZE = 100;
@@ -812,6 +851,9 @@
         const selectedCoordsEl = document.getElementById('selectedCoords');
         const filterAll = document.getElementById('filterAll');
         const formatFilters = document.querySelectorAll('.format-filter');
+        const albumFilter = document.getElementById('albumFilter');
+        const placeFilter = document.getElementById('placeFilter');
+        const resetFiltersBtn = document.getElementById('resetFiltersBtn');
         const deleteBtn = document.getElementById('deleteBtn');
         const confirmDialog = document.getElementById('confirmDialog');
         const confirmText = document.getElementById('confirmText');
@@ -829,18 +871,115 @@
             return formats;
         }
 
-        // Filter folders by format
-        async function filterFoldersByFormat() {
-            const formats = getAllowedFormats();
+        // The filters as the API takes them. Lists for /geo/assign, comma strings for the GET requests
+        function getFilters() {
+            const f = {};
+            if (selectedFormats && selectedFormats.length > 0) f.formats = selectedFormats;
+            if (tagFilter && tagFilter.getSelectedIds().length > 0) f.tag_ids = tagFilter.getSelectedIds();
+            if (tagFilter && tagFilter.getExcludedIds().length > 0) f.exclude_tag_ids = tagFilter.getExcludedIds();
+            if (albumFilter.value !== '') f.album_id = parseInt(albumFilter.value);
+            if (placeFilter.value !== '') f.zero = placeFilter.value === 'true';
+            return f;
+        }
+
+        function filterParams(filters) {
+            const params = new URLSearchParams();
+            Object.entries(filters).forEach(([k, v]) => params.set(k, Array.isArray(v) ? v.join(',') : v));
+            return params;
+        }
+
+        // "All folders" is offered only under a filter that really narrows the choice
+        function canShowAllFolders() {
+            const f = getFilters();
+            return Boolean(f.tag_ids) || f.album_id !== undefined || f.zero !== undefined;
+        }
+
+        async function fetchJson(url) {
+            const response = await fetch(url);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return response.json();
+        }
+
+        // Any filter has changed: new albums, folders and photos
+        async function applyFilters() {
             const allSelected = [...formatFilters].every(f => f.checked);
-            selectedFormats = allSelected ? null : formats;
+            selectedFormats = allSelected ? null : getAllowedFormats();
 
-            // Reload folders from API with new filter
-            await loadFolders();
+            albumFilter.classList.toggle('active', albumFilter.value !== '');
+            placeFilter.classList.toggle('active', placeFilter.value !== '');
+            resetFiltersBtn.style.display = canShowAllFolders() ? 'inline-block' : 'none';
 
-            // Reload photos from API (format filter is server-side)
-            if (selectedFolder) {
-                await loadPhotos(selectedFolder, false);
+            // A photo picked under the old filter may be out of sight now: it must not be assigned or deleted
+            selectedPhotos.clear();
+            updateSelectionInfo();
+            photosRequest++;            // photos still on their way belong to the old filter
+            photos = [];
+            currentFilteredPhotos = [];
+            selectedFolderCount = 0;    // no assigning until the new list is here
+            updateAssignButton();
+
+            loadAlbums();
+            const loaded = await loadFolders();
+            if (!loaded) return;        // failed, or a newer filter took over
+
+            // The chosen folder stays if the filter leaves something in it. "All folders" goes away
+            // together with the filter: never the whole library in one click
+            if (selectedFolder !== null && selectedFolder !== ALL_FOLDERS && getFolderCount(selectedFolder) > 0) {
+                await selectFolder(selectedFolder);
+            } else if (canShowAllFolders() && getFolderCount(ALL_FOLDERS) > 0) {
+                await selectFolder(ALL_FOLDERS);
+            } else {
+                showNoFolder(allFolders.length > 0 ? 'Выберите папку слева' : 'Под этим фильтром фото без места нет');
+            }
+        }
+
+        // Nothing is chosen: empty grid, nothing to assign
+        function showNoFolder(text, icon = '📁') {
+            photosRequest++;
+            folderIsLoading = false;
+            folderHasMore = false;
+            selectedFolder = null;
+            selectedFolderCount = 0;
+            selectedPhotos.clear();
+            photos = [];
+            currentFilteredPhotos = [];
+            updateSelectionInfo();
+            document.getElementById('photoInfoHeader').classList.remove('visible');
+            folderList.querySelectorAll('.folder-item.selected').forEach(item => item.classList.remove('selected'));
+            photosGrid.innerHTML = `<div class="empty-state"><div class="icon">${icon}</div>${text}</div>`;
+            document.getElementById('photoCount').textContent = '(0)';
+            updateAssignButton();
+        }
+
+        // Albums that still have photos without a place, the biggest first
+        async function loadAlbums() {
+            const request = ++albumsRequest;
+            const chosen = albumFilter.value;
+            const chosenTitle = albumFilter.selectedOptions[0] ? albumFilter.selectedOptions[0].dataset.title : '';
+            const filters = getFilters();
+            delete filters.album_id;
+            try {
+                const data = await fetchJson(`/geo/albums?${filterParams(filters)}`);
+                if (request !== albumsRequest) return;
+                const rows = [
+                    { value: '', title: 'Альбом: любой' },
+                    { value: '0', title: 'Вне альбомов', count: data.without_album },
+                    ...data.albums.map(a => ({ value: String(a.album_id), title: a.title, count: a.count }))
+                ];
+                // the chosen album stays in the list even when nothing is left in it
+                if (chosen !== '' && !rows.some(r => r.value === chosen)) {
+                    rows.push({ value: chosen, title: chosenTitle, count: 0 });
+                }
+                const now = albumFilter.value;
+                albumFilter.innerHTML = '';
+                rows.forEach(r => {
+                    const option = new Option(r.count === undefined ? r.title : `${r.title} (${r.count})`, r.value);
+                    option.dataset.title = r.title;
+                    albumFilter.add(option);
+                });
+                albumFilter.value = now;
+            } catch (error) {
+                console.error('Error loading albums:', error);
             }
         }
 
@@ -849,7 +988,7 @@
             // Filter "All" checkbox logic
             filterAll.addEventListener('change', () => {
                 formatFilters.forEach(f => f.checked = filterAll.checked);
-                filterFoldersByFormat();
+                applyFilters();
             });
 
             // Individual format checkbox change
@@ -859,7 +998,7 @@
                     const noneChecked = [...formatFilters].every(f => !f.checked);
                     filterAll.checked = allChecked;
                     filterAll.indeterminate = !allChecked && !noneChecked;
-                    filterFoldersByFormat();
+                    applyFilters();
                 });
             });
         }
@@ -947,25 +1086,31 @@
             }
         }
 
-        // Load folders
+        // Load folders. true = the list on the screen is the answer to the present filters
         async function loadFolders() {
+            const request = ++foldersRequest;
             folderList.innerHTML = '<div class="loading"><div class="spinner"></div>Загрузка...</div>';
 
             try {
-                let url = '/geo/folders';
-                if (selectedFormats && selectedFormats.length > 0) {
-                    url += `?formats=${encodeURIComponent(selectedFormats.join(','))}`;
-                }
-                const response = await fetch(url);
-                const data = await response.json();
-
+                const data = await fetchJson(`/geo/folders?${filterParams(getFilters())}`);
+                if (request !== foldersRequest) return false;
                 allFolders = data.folders;
                 renderFolders();
-
+                return true;
             } catch (error) {
                 console.error('Error loading folders:', error);
-                folderList.innerHTML = '<div class="empty-state">Ошибка загрузки</div>';
+                if (request === foldersRequest) {
+                    allFolders = [];
+                    folderList.innerHTML = '<div class="empty-state">Ошибка загрузки</div>';
+                }
+                return false;
             }
+        }
+
+        function getFolderCount(path) {
+            if (path === ALL_FOLDERS) return allFolders.reduce((sum, f) => sum + f.count, 0);
+            const folder = allFolders.find(f => f.path === path);
+            return folder ? folder.count : 0;
         }
 
         // Render folders (filtering is done server-side)
@@ -973,21 +1118,25 @@
             document.getElementById('folderCount').textContent = allFolders.length;
 
             if (allFolders.length === 0) {
+                const filtered = canShowAllFolders() || selectedFormats;
                 folderList.innerHTML = `
                     <div class="empty-state">
                         <div class="icon">✅</div>
-                        ${selectedFormats ? 'Нет фото с выбранными форматами без GPS' : 'Все фото имеют GPS координаты'}
+                        ${filtered ? 'Под этим фильтром фото без места нет' : 'Все фото имеют GPS координаты'}
                     </div>
                 `;
                 return;
             }
 
-            folderList.innerHTML = allFolders.map(folder => `
-                <div class="folder-item ${selectedFolder === folder.path ? 'selected' : ''}" data-path="${escapeHtml(folder.path)}">
-                    <span class="folder-path">${getShortPath(folder.path)}</span>
-                    <span class="folder-count">${folder.count}</span>
+            const item = (path, label, count, title, extra = '') => `
+                <div class="folder-item ${extra} ${selectedFolder === path ? 'selected' : ''}" data-path="${escapeAttr(path)}" title="${escapeAttr(title)}">
+                    <span class="folder-path">${escapeHtml(label)}</span>
+                    <span class="folder-count">${count}</span>
                 </div>
-            `).join('');
+            `;
+            folderList.innerHTML =
+                (canShowAllFolders() ? item(ALL_FOLDERS, 'Все папки', getFolderCount(ALL_FOLDERS), 'Всё под выбранным фильтром', 'all-folders') : '') +
+                allFolders.map(folder => item(folder.path, getShortPath(folder.path), folder.count, folder.path)).join('');
 
             // Attach click handlers
             folderList.querySelectorAll('.folder-item').forEach(item => {
@@ -1010,11 +1159,14 @@
             return div.innerHTML;
         }
 
+        function escapeAttr(text) {
+            return escapeHtml(text).replace(/"/g, '&quot;');
+        }
+
         // Select folder
         async function selectFolder(path) {
             selectedFolder = path;
-            const folderMeta = allFolders.find(f => f.path === path);
-            selectedFolderCount = folderMeta ? folderMeta.count : 0;
+            selectedFolderCount = getFolderCount(path);
             selectedPhotos.clear();
             updateSelectionInfo();
 
@@ -1089,7 +1241,8 @@
 
         // Load photos for folder (append=true adds next batch, false resets)
         async function loadPhotos(folder, append = false) {
-            if (folderIsLoading) return;
+            if (append && folderIsLoading) return;
+            const request = ++photosRequest;    // a new folder or filter overtakes a request on its way
             folderIsLoading = true;
 
             if (!append) {
@@ -1101,12 +1254,12 @@
             }
 
             try {
-                let url = `/geo/photos?folder=${encodeURIComponent(folder)}&limit=${FOLDER_PAGE_SIZE}&offset=${folderOffset}`;
-                if (selectedFormats && selectedFormats.length > 0) {
-                    url += `&formats=${encodeURIComponent(selectedFormats.join(','))}`;
-                }
-                const response = await fetch(url);
-                const data = await response.json();
+                const params = filterParams(getFilters());
+                if (folder !== ALL_FOLDERS) params.set('folder', folder);
+                params.set('limit', FOLDER_PAGE_SIZE);
+                params.set('offset', folderOffset);
+                const data = await fetchJson(`/geo/photos?${params}`);
+                if (request !== photosRequest) return;
 
                 folderHasMore = data.has_more;
 
@@ -1125,12 +1278,15 @@
 
             } catch (error) {
                 console.error('Error loading photos:', error);
-                if (!append) {
+                if (request !== photosRequest) return;
+                if (append) {
+                    folderOffset -= FOLDER_PAGE_SIZE;   // the next scroll asks for the same page again
+                } else {
                     photosGrid.innerHTML = '<div class="empty-state">Ошибка загрузки</div>';
                 }
                 hideFolderLoader();
             } finally {
-                folderIsLoading = false;
+                if (request === photosRequest) folderIsLoading = false;
             }
         }
 
@@ -1149,7 +1305,7 @@
                 photosGrid.innerHTML = `
                     <div class="empty-state" style="grid-column:1/-1">
                         <div class="icon">📷</div>
-                        Нет фото с выбранными форматами
+                        Нет фото под этим фильтром
                     </div>
                 `;
                 updateAssignButton();
@@ -1271,6 +1427,20 @@
             }
         }
 
+        // The rest of the same folder or filter stays on the screen, so one can go on with it
+        async function refreshAfterChange() {
+            loadStats();
+            loadAlbums();
+            selectedPhotos.clear();
+            updateSelectionInfo();
+            if (!await loadFolders()) return;
+            if (selectedFolder !== null && getFolderCount(selectedFolder) > 0) {
+                await selectFolder(selectedFolder);
+            } else {
+                showNoFolder('Выберите следующую папку', '✅');
+            }
+        }
+
         // Assign coordinates
         // Обработчик для "Привязать видимые"
         assignVisibleBtn.addEventListener('click', async () => {
@@ -1303,31 +1473,13 @@
                 });
 
                 const data = await response.json();
+                if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : `HTTP ${response.status}`);
 
                 if (data.success) {
                     showToast(`Привязано ${data.updated} видимых фото`);
 
                     // Reload data
-                    await loadStats();
-                    await loadFolders();
-
-                    // Clear selection
-                    selectedPhotos.clear();
-                    photos = [];
-                    currentFilteredPhotos = [];
-                    selectedFolder = null;
-                    updateSelectionInfo();
-
-                    // Hide photo info
-                    document.getElementById('photoInfoHeader').classList.remove('visible');
-
-                    photosGrid.innerHTML = `
-                        <div class="empty-state">
-                            <div class="icon">✅</div>
-                            Выберите следующую папку
-                        </div>
-                    `;
-                    document.getElementById('photoCount').textContent = '(0)';
+                    await refreshAfterChange();
                 } else {
                     showToast(data.message || 'Ошибка привязки', true);
                 }
@@ -1355,9 +1507,12 @@
             if (selectMode && selectedPhotos.size > 0) {
                 payload.image_ids = Array.from(selectedPhotos);
             } else if (selectedFolder) {
-                payload.folder = selectedFolder;
-                if (selectedFormats && selectedFormats.length > 0) {
-                    payload.formats = selectedFormats;
+                // the same filters as the list on the screen
+                Object.assign(payload, getFilters());
+                if (selectedFolder !== ALL_FOLDERS) {
+                    payload.folder = selectedFolder;
+                } else if (!confirm(`Привязать эту точку ко всем ${selectedFolderCount} фото под фильтром?`)) {
+                    return;
                 }
             } else {
                 showToast('Нет фото для привязки', true);
@@ -1375,30 +1530,13 @@
                 });
 
                 const data = await response.json();
+                if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : `HTTP ${response.status}`);
 
                 if (data.success) {
                     showToast(`Привязано ${data.updated} фото`);
 
                     // Reload data
-                    await loadStats();
-                    await loadFolders();
-
-                    // Clear selection
-                    selectedPhotos.clear();
-                    photos = [];
-                    selectedFolder = null;
-                    updateSelectionInfo();
-
-                    // Hide photo info
-                    document.getElementById('photoInfoHeader').classList.remove('visible');
-
-                    photosGrid.innerHTML = `
-                        <div class="empty-state">
-                            <div class="icon">✅</div>
-                            Выберите следующую папку
-                        </div>
-                    `;
-                    document.getElementById('photoCount').textContent = '(0)';
+                    await refreshAfterChange();
                 } else {
                     showToast('Ошибка привязки', true);
                 }
@@ -1476,17 +1614,7 @@
                     photosGrid.parentElement.classList.remove('select-mode');
                     updateSelectionInfo();
 
-                    // Update stats and folders
-                    await loadStats();
-                    await loadFolders();
-
-                    // Hide photo info
-                    document.getElementById('photoInfoHeader').classList.remove('visible');
-
-                    // Reload folder photos from server (or show empty state)
-                    if (selectedFolder) {
-                        await loadPhotos(selectedFolder, false);
-                    }
+                    await refreshAfterChange();
                 } else {
                     // No files deleted
                     showToast(`Не удалось удалить файлы`, true);
@@ -1531,7 +1659,21 @@
         // Initialize
         initFilters();
         loadStats();
-        loadFolders();
+        albumFilter.addEventListener('change', applyFilters);
+        placeFilter.addEventListener('change', applyFilters);
+        // Hidden photos (trash, private, document) are left out at first, as on the other pages
+        tagFilter = new TagFilter(document.getElementById('tagFilterContainer'), {
+            isAdmin: true,
+            excludeSystemByDefault: true,
+            onChanged: applyFilters
+        });
+        resetFiltersBtn.addEventListener('click', () => {
+            albumFilter.value = '';
+            placeFilter.value = '';
+            tagFilter.setIncluded([]);
+            applyFilters();
+        });
+        tagFilter.ready.then(applyFilters);
 
         // Lightbox
         const lightbox = document.getElementById('lightbox');

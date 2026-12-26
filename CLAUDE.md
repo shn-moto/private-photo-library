@@ -427,9 +427,10 @@ POST   /map/search              # текстовый поиск в геогра�
 
 # Geo Assignment API (привязка GPS координат)
 GET    /geo/stats               # статистика по фото без GPS (total, with_gps, without_gps)
-GET    /geo/folders             # папки с фото без GPS (path, count)
-GET    /geo/photos              # фото без GPS (query: folder, limit, offset)
-POST   /geo/assign              # привязать GPS к фото {"image_ids": [1,2,3], "latitude": 54.5, "longitude": 16.5}
+GET    /geo/folders             # папки с фото без GPS (path, count); фильтры: formats, tag_ids (все), exclude_tag_ids, album_id (0 = вне альбомов), zero (true = 0,0; false = без координат)
+GET    /geo/albums              # альбомы с фото без GPS (count) + without_album; те же фильтры, кроме album_id
+GET    /geo/photos              # фото без GPS (query: folder, limit, offset + те же фильтры)
+POST   /geo/assign              # привязать GPS к фото {"image_ids": [1,2,3], "latitude": 54.5, "longitude": 16.5} или folder / tag_ids / album_id / zero + фильтры (общие условия: _geo_missing_conditions)
 POST   /geo/geocode             # геокодирование текстового адреса → координаты
                                 # Body: {"query": "Минск, Лопатина 5"}
                                 # Response: {lat, lon, display, source} (source: exact/dms/gmaps/nominatim/gemini)

@@ -7363,8 +7363,71 @@ class GeoAssignRequest(BaseModel):
     image_ids: Optional[List[int]] = None  # Конкретные ID фото
     folder: Optional[str] = None  # Или папка целиком (все фото без GPS)
     formats: Optional[List[str]] = None  # Фильтр по форматам (при привязке по папке)
+    # Filters of the geo page: they narrow the folder, or stand alone (then at least one of
+    # tag_ids / album_id / zero must be given). Ignored with image_ids.
+    tag_ids: Optional[List[int]] = None  # the photo has ALL of them
+    exclude_tag_ids: Optional[List[int]] = None  # the photo has NONE of them
+    album_id: Optional[int] = None  # 0 = in no album
+    zero: Optional[bool] = None  # True = only the 0,0 heap, False = only without any coordinates
     latitude: float
     longitude: float
+
+
+def _parse_id_list(value: Optional[str]) -> List[int]:
+    """'3,5' -> [3, 5]; 400 on anything else."""
+    try:
+        return [int(v) for v in (value or "").split(",") if v.strip()]
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Ожидается список id через запятую")
+
+
+def _geo_missing_conditions(folder: Optional[str] = None, formats: Optional[List[str]] = None,
+                            tag_ids: Optional[List[int]] = None, exclude_tag_ids: Optional[List[int]] = None,
+                            album_id: Optional[int] = None, zero: Optional[bool] = None) -> list:
+    """Conditions for photos without GPS (NULL or 0) under the filters of the geo page.
+
+    One place for the lists AND for /geo/assign: what is assigned must be exactly what is shown.
+    """
+    from models.data_models import PhotoIndex, PhotoTag, AlbumPhoto
+    from sqlalchemy import or_, func, select
+
+    conditions = [or_(
+        PhotoIndex.latitude == None,  # noqa: E711
+        PhotoIndex.longitude == None,  # noqa: E711
+        PhotoIndex.latitude == 0,
+        PhotoIndex.longitude == 0
+    )]
+    if zero is True:
+        conditions += [PhotoIndex.latitude == 0, PhotoIndex.longitude == 0]
+    elif zero is False:
+        conditions.append(or_(PhotoIndex.latitude == None, PhotoIndex.longitude == None))  # noqa: E711
+
+    if folder:
+        # The folder itself, not its subfolders. autoescape: "_" of a folder name is no wildcard
+        prefix = folder.replace("\\", "/").rstrip("/") + "/"
+        conditions.append(PhotoIndex.file_path.startswith(prefix, autoescape=True))
+        conditions.append(func.strpos(func.substr(PhotoIndex.file_path, len(prefix) + 1), "/") == 0)
+
+    format_set = {f.strip().lower() for f in formats or [] if f.strip()}
+    if format_set:
+        if "jpg" in format_set:
+            format_set.add("jpeg")
+        if "heic" in format_set:
+            format_set.add("heif")
+        conditions.append(func.lower(PhotoIndex.file_format).in_(sorted(format_set)))
+
+    for tag_id in tag_ids or []:
+        conditions.append(PhotoIndex.image_id.in_(select(PhotoTag.image_id).where(PhotoTag.tag_id == tag_id)))
+    if exclude_tag_ids:
+        conditions.append(PhotoIndex.image_id.not_in(
+            select(PhotoTag.image_id).where(PhotoTag.tag_id.in_(exclude_tag_ids))))
+
+    if album_id == 0:
+        conditions.append(PhotoIndex.image_id.not_in(select(AlbumPhoto.image_id)))
+    elif album_id is not None:
+        conditions.append(PhotoIndex.image_id.in_(
+            select(AlbumPhoto.image_id).where(AlbumPhoto.album_id == album_id)))
+    return conditions
 
 
 @app.get("/geo/stats")
@@ -7401,8 +7464,12 @@ async def get_geo_stats():
 
 
 @app.get("/geo/folders")
-async def get_folders_without_gps(
-    formats: Optional[str] = Query(None, description="Фильтр по форматам (через запятую: jpg,heic,nef)")
+def get_folders_without_gps(
+    formats: Optional[str] = Query(None, description="Фильтр по форматам (через запятую: jpg,heic,nef)"),
+    tag_ids: Optional[str] = Query(None, description="Теги через запятую: у фото есть все"),
+    exclude_tag_ids: Optional[str] = Query(None, description="Теги через запятую: у фото нет ни одного"),
+    album_id: Optional[int] = Query(None, ge=0, description="Альбом; 0 = фото вне альбомов"),
+    zero: Optional[bool] = Query(None, description="true = только 0,0; false = только без координат")
 ):
     """
     Получить список папок с фото без GPS.
@@ -7412,38 +7479,14 @@ async def get_folders_without_gps(
         raise HTTPException(status_code=503, detail="Сервис не инициализирован")
 
     from models.data_models import PhotoIndex
-    from sqlalchemy import or_
-    import os
 
+    conditions = _geo_missing_conditions(None, (formats or "").split(","), _parse_id_list(tag_ids),
+                                         _parse_id_list(exclude_tag_ids), album_id, zero)
     session = db_manager.get_session()
     try:
-        # Базовый запрос - фото без GPS (NULL или 0)
-        query = session.query(PhotoIndex.file_path, PhotoIndex.file_format).filter(
-            or_(
-                PhotoIndex.latitude == None,
-                PhotoIndex.longitude == None,
-                PhotoIndex.latitude == 0,
-                PhotoIndex.longitude == 0
-            )
-        )
-
-        # Фильтр по форматам
-        if formats:
-            format_list = [f.strip().lower() for f in formats.split(',') if f.strip()]
-            if format_list:
-                format_conditions = [PhotoIndex.file_format.ilike(f) for f in format_list]
-                # Also check for jpeg when jpg is requested
-                if 'jpg' in format_list and 'jpeg' not in format_list:
-                    format_conditions.append(PhotoIndex.file_format.ilike('jpeg'))
-                if 'heic' in format_list and 'heif' not in format_list:
-                    format_conditions.append(PhotoIndex.file_format.ilike('heif'))
-                query = query.filter(or_(*format_conditions))
-
-        photos = query.all()
-
         # Собрать уникальные папки и подсчитать файлы
         folder_counts = {}
-        for file_path, file_format in photos:
+        for (file_path,) in session.query(PhotoIndex.file_path).filter(*conditions):
             # Нормализуем путь (Windows/Linux)
             folder = os.path.dirname(file_path).replace("\\", "/")
             folder_counts[folder] = folder_counts.get(folder, 0) + 1
@@ -7463,77 +7506,78 @@ async def get_folders_without_gps(
         session.close()
 
 
+@app.get("/geo/albums")
+def get_albums_without_gps(
+    formats: Optional[str] = Query(None, description="Фильтр по форматам (через запятую: jpg,heic,nef)"),
+    tag_ids: Optional[str] = Query(None, description="Теги через запятую: у фото есть все"),
+    exclude_tag_ids: Optional[str] = Query(None, description="Теги через запятую: у фото нет ни одного"),
+    zero: Optional[bool] = Query(None, description="true = только 0,0; false = только без координат")
+):
+    """Альбомы, в которых есть фото без GPS, больше всего - первыми; плюс число таких фото вне альбомов."""
+    if not db_manager:
+        raise HTTPException(status_code=503, detail="Сервис не инициализирован")
+
+    from models.data_models import PhotoIndex, Album, AlbumPhoto
+    from sqlalchemy import func
+
+    args = ((formats or "").split(","), _parse_id_list(tag_ids), _parse_id_list(exclude_tag_ids))
+    session = db_manager.get_session()
+    try:
+        count = func.count(PhotoIndex.image_id)
+        rows = session.query(Album.album_id, Album.title, count).join(
+            AlbumPhoto, AlbumPhoto.album_id == Album.album_id
+        ).join(PhotoIndex, PhotoIndex.image_id == AlbumPhoto.image_id).filter(
+            *_geo_missing_conditions(None, *args, None, zero)
+        ).group_by(Album.album_id, Album.title).order_by(count.desc(), Album.title).all()
+        no_album = session.query(count).filter(*_geo_missing_conditions(None, *args, 0, zero)).scalar()
+        return {
+            "albums": [{"album_id": r[0], "title": r[1], "count": r[2]} for r in rows],
+            "without_album": no_album
+        }
+    finally:
+        session.close()
+
+
 @app.get("/geo/photos")
-async def get_photos_without_gps(
+def get_photos_without_gps(
     folder: Optional[str] = Query(None, description="Фильтр по папке"),
     formats: Optional[str] = Query(None, description="Фильтр по форматам (через запятую: jpg,heic,nef)"),
+    tag_ids: Optional[str] = Query(None, description="Теги через запятую: у фото есть все"),
+    exclude_tag_ids: Optional[str] = Query(None, description="Теги через запятую: у фото нет ни одного"),
+    album_id: Optional[int] = Query(None, ge=0, description="Альбом; 0 = фото вне альбомов"),
+    zero: Optional[bool] = Query(None, description="true = только 0,0; false = только без координат"),
     limit: int = Query(200, ge=1, le=1000, description="Максимальное количество фото"),
     offset: int = Query(0, ge=0, description="Смещение для пагинации")
 ):
     """
-    Получить фото без GPS, опционально фильтруя по папке и формату.
+    Получить фото без GPS, опционально фильтруя по папке, формату, тегам и альбому.
     """
     if not db_manager:
         raise HTTPException(status_code=503, detail="Сервис не инициализирован")
 
     from models.data_models import PhotoIndex
-    from sqlalchemy import or_
 
+    conditions = _geo_missing_conditions(folder, (formats or "").split(","), _parse_id_list(tag_ids),
+                                         _parse_id_list(exclude_tag_ids), album_id, zero)
     session = db_manager.get_session()
     try:
-        # Базовый фильтр - фото без GPS (NULL или 0)
-        query = session.query(PhotoIndex).filter(
-            or_(
-                PhotoIndex.latitude == None,
-                PhotoIndex.longitude == None,
-                PhotoIndex.latitude == 0,
-                PhotoIndex.longitude == 0
-            )
-        )
-
-        # Фильтр по папке (путь содержит папку)
-        if folder:
-            # Нормализуем путь для поиска
-            folder_normalized = folder.replace("\\", "/")
-            # Ищем файлы в этой папке (не в подпапках)
-            # file_path должен начинаться с folder и после folder не должно быть /
-            query = query.filter(
-                PhotoIndex.file_path.like(f"{folder_normalized}/%")
-            ).filter(
-                ~PhotoIndex.file_path.like(f"{folder_normalized}/%/%")
-            )
-
-        # Фильтр по форматам
-        if formats:
-            format_list = [f.strip().lower() for f in formats.split(',') if f.strip()]
-            if format_list:
-                format_conditions = [PhotoIndex.file_format.ilike(f) for f in format_list]
-                # Also check for jpeg when jpg is requested
-                if 'jpg' in format_list and 'jpeg' not in format_list:
-                    format_conditions.append(PhotoIndex.file_format.ilike('jpeg'))
-                if 'heic' in format_list and 'heif' not in format_list:
-                    format_conditions.append(PhotoIndex.file_format.ilike('heif'))
-                query = query.filter(or_(*format_conditions))
-
-        # Общее количество
+        query = session.query(PhotoIndex.image_id, PhotoIndex.file_path, PhotoIndex.file_name, PhotoIndex.file_format,
+                              PhotoIndex.file_size, PhotoIndex.photo_date).filter(*conditions)
         total = query.count()
 
-        # Получить фото с пагинацией (сортировка по дате съемки)
-        photos = query.order_by(PhotoIndex.photo_date.asc().nullslast()).offset(offset).limit(limit).all()
+        # image_id breaks ties: many photos share a date, the pages must not overlap
+        photos = query.order_by(PhotoIndex.photo_date.asc().nullslast(), PhotoIndex.image_id
+                                ).offset(offset).limit(limit).all()
 
-        results = []
-        for photo in photos:
-            results.append({
+        return {
+            "photos": [{
                 "image_id": photo.image_id,
                 "file_path": photo.file_path,
                 "file_name": photo.file_name,
                 "file_format": photo.file_format,
                 "file_size": photo.file_size,
                 "photo_date": photo.photo_date.isoformat() if photo.photo_date else None
-            })
-
-        return {
-            "photos": results,
+            } for photo in photos],
             "total": total,
             "limit": limit,
             "offset": offset,
@@ -7713,21 +7757,25 @@ async def geocode_location(request: GeocodeRequest):
 
 
 @app.post("/geo/assign")
-async def assign_geo_coordinates(request: GeoAssignRequest):
+def assign_geo_coordinates(request: GeoAssignRequest):
     """
     Привязать GPS координаты к выбранным фото.
     Можно указать:
     - image_ids: конкретные ID фото
     - folder: путь к папке (обновит все фото без GPS в этой папке)
+    - tag_ids / album_id / zero: фото без GPS под фильтром, во всех папках или вместе с folder
     """
     if not db_manager:
         raise HTTPException(status_code=503, detail="Сервис не инициализирован")
 
-    if not request.image_ids and not request.folder:
-        raise HTTPException(status_code=400, detail="Укажите image_ids или folder")
+    # exclude_tag_ids or formats alone would mean nearly the whole library: not enough to assign by.
+    # An empty image_ids list is a mistake of the caller, never "everything under the filter".
+    by_filter = request.image_ids is None and (
+        request.folder or request.tag_ids or request.album_id is not None or request.zero is not None)
+    if not request.image_ids and not by_filter:
+        raise HTTPException(status_code=400, detail="Укажите image_ids, folder, tag_ids, album_id или zero")
 
     from models.data_models import PhotoIndex
-    from sqlalchemy import or_
 
     session = db_manager.get_session()
     try:
@@ -7743,33 +7791,10 @@ async def assign_geo_coordinates(request: GeoAssignRequest):
                 synchronize_session=False
             )
         else:
-            # Привязка по папке - все фото без GPS
-            folder_normalized = request.folder.replace("\\", "/")
-
-            # Базовый фильтр - фото без GPS в указанной папке
-            query = session.query(PhotoIndex).filter(
-                or_(
-                    PhotoIndex.latitude == None,
-                    PhotoIndex.longitude == None,
-                    PhotoIndex.latitude == 0,
-                    PhotoIndex.longitude == 0
-                )
-            ).filter(
-                PhotoIndex.file_path.like(f"{folder_normalized}/%")
-            ).filter(
-                ~PhotoIndex.file_path.like(f"{folder_normalized}/%/%")
-            )
-
-            # Фильтр по форматам
-            if request.formats:
-                format_list = [f.strip().lower() for f in request.formats if f.strip()]
-                if format_list:
-                    format_conditions = [PhotoIndex.file_format.ilike(f) for f in format_list]
-                    if 'jpg' in format_list and 'jpeg' not in format_list:
-                        format_conditions.append(PhotoIndex.file_format.ilike('jpeg'))
-                    if 'heic' in format_list and 'heif' not in format_list:
-                        format_conditions.append(PhotoIndex.file_format.ilike('heif'))
-                    query = query.filter(or_(*format_conditions))
+            # Привязка по папке и фильтрам - все фото без GPS, которые показывает страница
+            query = session.query(PhotoIndex).filter(*_geo_missing_conditions(
+                request.folder, request.formats, request.tag_ids, request.exclude_tag_ids,
+                request.album_id, request.zero))
 
             updated = query.update(
                 {
