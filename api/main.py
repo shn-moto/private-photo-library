@@ -9984,17 +9984,12 @@ async def _document_save(token: str, user_id: Optional[int]) -> dict:
     if image_id:
         session = db_manager.get_session()
         try:
-            tag_id = session.execute(
-                text("SELECT tag_id FROM tag WHERE name = :n"), {"n": "документы"}
-            ).scalar()
-            if not tag_id:
-                tag_id = session.execute(
-                    text("INSERT INTO tag (name, color, is_system) VALUES (:n, :c, FALSE) RETURNING tag_id"),
-                    {"n": "документы", "c": "#7e57c2"},
-                ).scalar()
+            # The system tag: only system tags are left out of the views by default
             session.execute(
-                text("INSERT INTO photo_tag (image_id, tag_id) VALUES (:i, :t) ON CONFLICT DO NOTHING"),
-                {"i": image_id, "t": tag_id},
+                text("INSERT INTO photo_tag (image_id, tag_id) "
+                     "SELECT :i, tag_id FROM tag WHERE name = 'document' AND is_system "
+                     "ON CONFLICT DO NOTHING"),
+                {"i": image_id},
             )
             session.commit()
         except Exception as e:
