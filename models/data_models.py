@@ -324,6 +324,7 @@ class Album(Base):
     description = Column(Text, nullable=True)
     cover_image_id = Column(Integer, ForeignKey("photo_index.image_id", ondelete="SET NULL"), nullable=True)
     is_public = Column(Boolean, nullable=False, server_default='false')
+    is_hidden = Column(Boolean, nullable=False, server_default='false')  # kept, but left out of the lists
     sort_order = Column(Integer, nullable=False, server_default='0')
     created_at = Column(DateTime, default=datetime.now)
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)

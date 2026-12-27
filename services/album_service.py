@@ -46,7 +46,8 @@ class AlbumRepository:
         title: Optional[str] = None,
         description: Optional[str] = None,
         cover_image_id: Optional[int] = None,
-        is_public: Optional[bool] = None
+        is_public: Optional[bool] = None,
+        is_hidden: Optional[bool] = None
     ) -> bool:
         """Update album. Returns True if album was found."""
         album = session.query(Album).filter(Album.album_id == album_id).first()
@@ -61,6 +62,8 @@ class AlbumRepository:
             album.cover_image_id = cover_image_id
         if is_public is not None:
             album.is_public = is_public
+        if is_hidden is not None:
+            album.is_hidden = is_hidden
 
         album.updated_at = datetime.now()
         return True
@@ -80,9 +83,10 @@ class AlbumRepository:
         include_public: bool = True,
         search: Optional[str] = None,
         limit: int = 100,
-        offset: int = 0
+        offset: int = 0,
+        hidden: bool = False
     ) -> List[Dict]:
-        """List albums with photo counts."""
+        """List albums with photo counts: the ordinary ones, or only the hidden ones."""
         query = session.query(
             Album.album_id,
             Album.title,
@@ -102,7 +106,7 @@ class AlbumRepository:
             Album.user_id,
             Album.created_at,
             Album.updated_at
-        )
+        ).filter(Album.is_hidden == hidden)
 
         # Filter by user
         if user_id is not None:
@@ -371,6 +375,7 @@ class AlbumService:
                 "description": album.description,
                 "cover_image_id": album.cover_image_id,
                 "is_public": album.is_public,
+                "is_hidden": album.is_hidden,
                 "user_id": album.user_id,
                 "sort_order": album.sort_order,
                 "created_at": album.created_at.isoformat() if album.created_at else None,
@@ -386,13 +391,14 @@ class AlbumService:
         title: Optional[str] = None,
         description: Optional[str] = None,
         cover_image_id: Optional[int] = None,
-        is_public: Optional[bool] = None
+        is_public: Optional[bool] = None,
+        is_hidden: Optional[bool] = None
     ) -> bool:
         """Update album details. Returns True if found and updated."""
         session = self.session_factory()
         try:
             success = self.repository.update_album(
-                session, album_id, title, description, cover_image_id, is_public
+                session, album_id, title, description, cover_image_id, is_public, is_hidden
             )
             if success:
                 session.commit()
@@ -427,14 +433,26 @@ class AlbumService:
         include_public: bool = True,
         search: Optional[str] = None,
         limit: int = 100,
-        offset: int = 0
+        offset: int = 0,
+        hidden: bool = False
     ) -> List[Dict]:
         """List albums with optional search."""
         session = self.session_factory()
         try:
             return self.repository.list_albums(
-                session, user_id, include_public, search, limit, offset
+                session, user_id, include_public, search, limit, offset, hidden
             )
+        finally:
+            session.close()
+
+    def count_hidden(self, user_id: Optional[int] = None) -> int:
+        """Hidden albums of the user, None = of everybody."""
+        session = self.session_factory()
+        try:
+            query = session.query(func.count(Album.album_id)).filter(Album.is_hidden == True)  # noqa: E712
+            if user_id is not None:
+                query = query.filter(Album.user_id == user_id)
+            return query.scalar() or 0
         finally:
             session.close()
 

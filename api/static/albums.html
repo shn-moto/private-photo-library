@@ -263,7 +263,7 @@
                 gap: 10px;
                 padding: 12px;
             }
-            .toolbar { padding: 8px 10px; gap: 8px; }
+            .toolbar { padding: 8px 10px; gap: 8px; flex-wrap: wrap; }
             .search-box input { width: 140px; }
         }
         @media (max-width: 1100px) {
@@ -288,6 +288,7 @@
             <input type="text" id="searchInput" placeholder="Поиск альбомов...">
         </div>
 
+        <button class="btn btn-secondary" id="hiddenBtn" style="display: none;"></button>
         <button class="btn btn-primary" id="createBtn">+ Новый альбом</button>
     </div>
 
@@ -295,8 +296,8 @@
 
     <div class="empty-state" id="emptyState" style="display: none;">
         <div class="empty-state-icon">&#128218;</div>
-        <h2>Нет альбомов</h2>
-        <p>Создайте первый альбом для организации фотографий</p>
+        <h2 id="emptyTitle">Нет альбомов</h2>
+        <p id="emptyText">Создайте первый альбом для организации фотографий</p>
         <button class="btn btn-primary" onclick="openCreateDialog()">+ Создать альбом</button>
     </div>
 
@@ -321,6 +322,7 @@
     <div class="context-menu" id="contextMenu">
         <div class="context-menu-item" data-action="rename">Переименовать</div>
         <div class="context-menu-item" data-action="toggle-public">Сделать публичным</div>
+        <div class="context-menu-item" data-action="toggle-hidden">Скрыть</div>
         <div class="context-menu-item" data-action="export-google">Экспорт в Google Фото</div>
         <div class="context-menu-item danger" data-action="delete">Удалить</div>
     </div>
@@ -340,6 +342,8 @@
     <script src="/album_picker.js"></script>
     <script>
         let albums = [];
+        let showHidden = false;     // the page shows only the hidden albums
+        let albumsRequest = 0;
         let editingAlbumId = null;
         let contextAlbumId = null;
         let searchTimeout = null;
@@ -347,16 +351,26 @@
         // ==================== Load Albums ====================
 
         async function loadAlbums(search = '') {
+            const request = ++albumsRequest;
             try {
                 const params = new URLSearchParams({limit: '500'});
                 if (search) params.set('search', search);
+                if (showHidden) params.set('hidden', 'true');
                 const resp = await fetch('/albums?' + params);
                 const data = await resp.json();
+                if (request !== albumsRequest) return;  // a newer request is on its way
                 albums = data.albums || [];
+                updateHiddenButton(data.hidden_count || 0);
                 renderAlbums();
             } catch (err) {
                 console.error('Error loading albums:', err);
             }
+        }
+
+        function updateHiddenButton(count) {
+            const btn = document.getElementById('hiddenBtn');
+            btn.style.display = showHidden || count > 0 ? '' : 'none';
+            btn.textContent = showHidden ? '← Все альбомы' : `Скрытые (${count})`;
         }
 
         function renderAlbums() {
@@ -366,6 +380,9 @@
             if (albums.length === 0) {
                 grid.style.display = 'none';
                 emptyState.style.display = 'flex';
+                document.getElementById('emptyTitle').textContent = showHidden ? 'Нет скрытых альбомов' : 'Нет альбомов';
+                document.getElementById('emptyText').textContent = showHidden
+                    ? 'Скрыть альбом можно в его меню (⋮)' : 'Создайте первый альбом для организации фотографий';
                 return;
             }
 
@@ -464,9 +481,11 @@
             const publicItem = menu.querySelector('[data-action="toggle-public"]');
             publicItem.textContent = album && album.is_public ? 'Сделать приватным' : 'Сделать публичным';
 
+            menu.querySelector('[data-action="toggle-hidden"]').textContent = showHidden ? 'Вернуть из скрытых' : 'Скрыть';
+
             // Position
             menu.style.left = Math.min(event.clientX, window.innerWidth - 180) + 'px';
-            menu.style.top = Math.min(event.clientY, window.innerHeight - 160) + 'px';
+            menu.style.top = Math.min(event.clientY, window.innerHeight - 200) + 'px';
             menu.classList.add('active');
         }
 
@@ -500,6 +519,20 @@
                     showToast(album.is_public ? 'Альбом стал приватным' : 'Альбом стал публичным');
                     loadAlbums(document.getElementById('searchInput').value.trim());
                 }
+            } else if (action === 'toggle-hidden') {
+                const album = albums.find(a => a.album_id === albumId);
+                const hide = !showHidden;
+                const resp = await fetch(`/albums/${albumId}`, {
+                    method: 'PUT',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({is_hidden: hide})
+                }).catch(() => null);
+                if (resp && resp.ok) {
+                    showToast(`Альбом "${album ? album.title : ''}" ${hide ? 'скрыт' : 'снова в списке'}`);
+                    loadAlbums(document.getElementById('searchInput').value.trim());
+                } else {
+                    showToast('Не получилось: ' + (resp ? resp.status : 'нет связи'));
+                }
             } else if (action === 'delete') {
                 const album = albums.find(a => a.album_id === albumId);
                 document.getElementById('confirmText').textContent =
@@ -523,6 +556,12 @@
         function closeConfirmDialog() {
             document.getElementById('confirmDialog').classList.remove('active');
         }
+
+        // ==================== Hidden albums ====================
+        document.getElementById('hiddenBtn').addEventListener('click', () => {
+            showHidden = !showHidden;
+            loadAlbums(document.getElementById('searchInput').value.trim());
+        });
 
         // ==================== Search ====================
 

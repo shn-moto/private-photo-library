@@ -195,6 +195,7 @@ CREATE TABLE IF NOT EXISTS album (
     description TEXT,
     cover_image_id INTEGER REFERENCES photo_index(image_id) ON DELETE SET NULL,
     is_public BOOLEAN NOT NULL DEFAULT FALSE,
+    is_hidden BOOLEAN NOT NULL DEFAULT FALSE,
     sort_order INTEGER NOT NULL DEFAULT 0,
     created_at TIMESTAMP DEFAULT NOW(),
     updated_at TIMESTAMP DEFAULT NOW()

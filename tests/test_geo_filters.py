@@ -120,6 +120,29 @@ def test_albums_count_only_photos_without_a_place():
     assert data["without_album"] == 2
 
 
+def test_hidden_album_leaves_the_lists_and_comes_back():
+    from services.album_service import AlbumService
+    service = AlbumService(main.db_manager.get_session)
+
+    def titles(**kw):
+        return [a["title"] for a in service.list_albums(**{"user_id": None, **kw})]
+
+    def geo():
+        data = main.get_albums_without_gps(formats=None, tag_ids=None, exclude_tag_ids=None, zero=None)
+        return [a["title"] for a in data["albums"]], data["without_album"]
+
+    assert geo() == (["A", "B"], 2)
+    assert service.update_album(1, is_hidden=True)
+    assert titles() == ["B"] and titles(hidden=True) == ["A"] and titles(search="a") == []
+    assert service.count_hidden() == service.count_hidden(1) == 1 and service.count_hidden(2) == 0
+    assert geo() == (["B"], 2)
+    assert service.get_album(1)["photo_count"] == 3     # nothing is lost
+    service.update_album(1, title="A2")                 # another edit does not unhide
+    assert titles(hidden=True) == ["A2"]
+    service.update_album(1, is_hidden=False)
+    assert sorted(titles()) == ["A2", "B"] and service.count_hidden() == 0
+
+
 if __name__ == "__main__":
     if not DB_URL:
         sys.exit("GEO_TEST_DATABASE_URL is not set")

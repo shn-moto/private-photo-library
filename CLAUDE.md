@@ -525,10 +525,10 @@ POST   /photos/tags/bulk         # массовое добавление/уда�
                                  # Optimized: single SQL queries instead of N×M
 
 # Album API (фотоальбомы)
-GET    /albums                    # список альбомов (query: user_id, search, limit, offset)
+GET    /albums                    # список альбомов (query: search, hidden, limit, offset); скрытых нет, hidden=true - только они; + hidden_count
 POST   /albums                    # создать альбом {"title", "description", "is_public"}
 GET    /albums/{album_id}         # информация об альбоме (с photo_count)
-PUT    /albums/{album_id}         # обновить альбом {title, description, cover_image_id, is_public}
+PUT    /albums/{album_id}         # обновить альбом {title, description, cover_image_id, is_public, is_hidden}
 DELETE /albums/{album_id}         # удалить альбом (cascade album_photos)
 GET    /albums/{album_id}/photos  # фото в альбоме (query: limit, offset)
 POST   /albums/{album_id}/photos  # добавить фото {"image_ids": [1,2,3]}

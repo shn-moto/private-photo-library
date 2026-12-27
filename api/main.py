@@ -1265,6 +1265,7 @@ class AlbumUpdateRequest(BaseModel):
     description: Optional[str] = None
     cover_image_id: Optional[int] = None
     is_public: Optional[bool] = None
+    is_hidden: Optional[bool] = None  # убрать из списков, не удаляя
 
 
 class AlbumAddPhotosRequest(BaseModel):
@@ -7001,10 +7002,11 @@ def _check_album_access(album: dict, request: Request, write: bool = False) -> N
 async def list_albums(
     request: Request,
     search: Optional[str] = Query(None),
+    hidden: bool = Query(False, description="true = только скрытые альбомы"),
     limit: int = Query(100, ge=1, le=1000),
     offset: int = Query(0, ge=0)
 ):
-    """Список альбомов пользователя"""
+    """Список альбомов пользователя (без скрытых; hidden=true - только скрытые)"""
     if not album_service:
         raise HTTPException(status_code=503, detail="Album service не доступен")
 
@@ -7014,9 +7016,11 @@ async def list_albums(
     effective_user_id = None if is_admin else user_id
 
     albums = album_service.list_albums(
-        user_id=effective_user_id, search=search, limit=limit, offset=offset
+        user_id=effective_user_id, search=search, limit=limit, offset=offset, hidden=hidden,
+        include_public=not hidden  # a user sees only own hidden albums, not the public ones the admin hid
     )
-    return {"albums": albums, "count": len(albums), "limit": limit, "offset": offset}
+    return {"albums": albums, "count": len(albums), "limit": limit, "offset": offset,
+            "hidden_count": album_service.count_hidden(effective_user_id)}
 
 
 @app.post("/albums")
@@ -7075,7 +7079,8 @@ async def update_album(album_id: int, request_body: AlbumUpdateRequest, request:
         title=request_body.title,
         description=request_body.description,
         cover_image_id=request_body.cover_image_id,
-        is_public=is_public
+        is_public=is_public,
+        is_hidden=request_body.is_hidden
     )
     if not success:
         raise HTTPException(status_code=404, detail="Альбом не найден")
@@ -7527,6 +7532,7 @@ def get_albums_without_gps(
         rows = session.query(Album.album_id, Album.title, count).join(
             AlbumPhoto, AlbumPhoto.album_id == Album.album_id
         ).join(PhotoIndex, PhotoIndex.image_id == AlbumPhoto.image_id).filter(
+            Album.is_hidden == False,  # noqa: E712
             *_geo_missing_conditions(None, *args, None, zero)
         ).group_by(Album.album_id, Album.title).order_by(count.desc(), Album.title).all()
         no_album = session.query(count).filter(*_geo_missing_conditions(None, *args, 0, zero)).scalar()
