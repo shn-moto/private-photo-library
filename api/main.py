@@ -11095,12 +11095,30 @@ async def upload_photo(
         folder_dt = datetime.datetime.now()
         base_name = f"photo_{hashlib.sha1(data).hexdigest()[:16]}{ext}"
 
-    from services.storage import resolve_upload, wifi_sync_roots
+    from services.storage import find_same_shot, resolve_upload, trashed_folder, wifi_sync_roots
+    roots = wifi_sync_roots()
     subdir = Path(str(user_id)) / str(folder_dt.year) / f"{folder_dt.month:02d}"
+
+    # Folders where a re-sent file may already be: the trash (a trashed photo must not
+    # come back), and for an undated one last month too - its folder is the upload month.
+    subdirs = [subdir]
+    if creation_dt is None:
+        last_month = folder_dt.replace(day=1) - datetime.timedelta(days=1)
+        subdirs.append(Path(str(user_id)) / str(last_month.year) / f"{last_month.month:02d}")
+    folders = [root / d for root in roots for d in subdirs]
+    trashed = [t for t in (trashed_folder(f) for f in folders) if t]
 
     # Deduplicate by content, on every disk the sync has ever written to: a
     # photo re-sent after the sync moved to another disk is still a duplicate.
-    dest_path, is_duplicate = resolve_upload(wifi_sync_roots(), subdir, base_name, data)
+    dest_path, is_duplicate = resolve_upload(roots, subdir, base_name, data, also=folders + trashed)
+    if not is_duplicate and creation_dt is not None and ext not in _VIDEO_EXTS:
+        # GET /upload/sync makes the phone send the last photos again. The stored file may be
+        # the full original while the phone sends its cropped version: same shot, other bytes.
+        user_dirs = [root / str(user_id) for root in roots]
+        user_dirs += [t for t in (trashed_folder(d) for d in user_dirs) if t]
+        same_shot = find_same_shot(user_dirs, creation_dt, data)
+        if same_shot:
+            dest_path, is_duplicate = same_shot, True
 
     if is_duplicate:
         logger.info(f"Upload: duplicate skipped user_id={user_id} → {dest_path.name} ({len(data)} bytes)")
@@ -11199,9 +11217,15 @@ async def upload_indexed(request: Request, folder: str = Query("_GENERATED"), na
     return {"image_id": image_id, "path": str(dest), "duplicate": duplicate}
 
 
+# The Shortcut's "taken after" filter skips about a minute after the date it is given: every run
+# lost what was taken right after the last synced photo (42 of 56 gaps, May-Dec 2026). The date
+# is therefore handed out earlier than the watermark; what comes twice is dropped as a duplicate.
+_SYNC_OVERLAP = datetime.timedelta(minutes=2)
+
+
 @app.get("/upload/sync/{user_id}")
 def get_last_sync(user_id: int):
-    """Get last sync timestamp for a user. Returns ISO datetime or null."""
+    """The date the phone should sync from: the watermark minus the overlap. ISO datetime or null."""
     session = db_manager.get_session()
     try:
         row = session.execute(
@@ -11212,7 +11236,7 @@ def get_last_sync(user_id: int):
         session.close()
     if not row:
         raise HTTPException(status_code=404, detail="User not found")
-    return {"user_id": user_id, "last_sync_at": row[0].isoformat() if row[0] else None}
+    return {"user_id": user_id, "last_sync_at": (row[0] - _SYNC_OVERLAP).isoformat() if row[0] else None}
 
 
 @app.get("/favicon.ico", include_in_schema=False)

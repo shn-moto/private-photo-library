@@ -2267,6 +2267,14 @@ Removed dead code from `models/data_models.py`: unused `UUID`/`uuid` imports; du
 - **Dedup is unaffected and confirmed working**: deterministic path keyed on the photo's own date, then a length + SHA1 comparison against the file already at that path → `{"status": "duplicate"}`, nothing written, no DB row. Note the watermark **is** still advanced for duplicates (by the photo's own date), which is what lets a re-sync walk forward through an already-synced range without re-storing anything.
 - **Recovery note**: rolling the watermark back re-offers everything after it. Photos already on the server are skipped, but the phone still transfers each file before the server can compare bytes — so a months-long rollback means many GB over WiFi even though nothing is duplicated.
 
+### WiFi Sync — Overlap, and the Same Shot in Another Version (Dec 27, 2026)
+
+- **Symptom**: every sync run lost what was taken within about a minute after the last synced photo (42 of 56 gaps since May); the server saw only 200s, the phone never sent them. The Shortcut's "after" filter behaves as if the date were a minute later.
+- **Fix**: `GET /upload/sync/{user_id}` returns the watermark **minus 2 minutes** (`_SYNC_OVERLAP`); `app_user.last_sync_at` itself is unchanged. The last photos are therefore sent again on every run.
+- **Dedup by shot, not only by bytes** (`services/storage.py` `find_same_shot`): the Shortcut sends the EDITED version (crop, portrait blur), the file on the server may be the full original. Same `DateTimeOriginal` + `SubSecTimeOriginal` (2 ms tolerance, an edit may round it) + camera model = the same shot, nothing stored. Burst frames differ in the milliseconds. Checked on 2004 pairs of original / edited. A copy the user made and edited on the phone counts as the same shot too.
+- **The trash is looked into**: a photo moved to `TRASH_DIR` does not come back with the overlap. Undated files are also looked for in last month's folder (their folder is the upload month).
+- Test: `tests/test_wifi_sync.py` (throwaway Postgres).
+
 ### Document Photo Tool (Sep 2, 2026)
 
 - **Goal**: prepare a passport-style photo from an archive photo, driven from the AI chat in the lightbox. Poland only for now (karta pobytu, MOS upload + 35x45 mm print), built to extend.
