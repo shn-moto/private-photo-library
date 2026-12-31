@@ -2380,3 +2380,9 @@ Removed dead code from `models/data_models.py`: unused `UUID`/`uuid` imports; du
 ## Not Implemented
 
 - Video file indexing — detected and skipped
+
+### A place is searched by albums too (Dec 31, 2026)
+
+- `set_bounds` of the search assistant carries `album_ids` (it gets the list of albums the asker sees); they come out as `place_album_ids`, the place's name as `place`.
+- `/search/text` takes `place_album_ids` with the bounds: photos of these albums without coordinates (NULL or 0,0) pass the geo filter. A photo placed elsewhere does not. Ids of albums the caller may not see are ignored.
+- Used by the search page, the Telegram bot and the voice assistant. Test: `tests/test_geo_filters.py` (throwaway Postgres).

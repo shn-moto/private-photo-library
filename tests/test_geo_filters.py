@@ -143,6 +143,44 @@ def test_hidden_album_leaves_the_lists_and_comes_back():
     assert sorted(titles()) == ["A2", "B"] and service.count_hidden() == 0
 
 
+def test_search_in_a_place_takes_unplaced_photos_of_its_albums():
+    def found(**kw):
+        return {r.image_id for r in main._search_by_text(
+            main.TextSearchRequest(min_lat=50, max_lat=55, min_lon=28, max_lon=30, **kw), False, "", 0.0).results}
+
+    assert found() == {6}
+    assert found(place_album_ids=[]) == {6}
+    assert found(place_album_ids=[1]) == {1, 2, 6}          # without a place and at 0,0
+    assert found(place_album_ids=[2]) == {6}                # 4 is trash
+    assert found(place_album_ids=[1], tag_ids=[2]) == {2}   # the other filters still hold
+    s = main.db_manager.get_session()
+    s.execute(text("UPDATE photo_index SET latitude = 10, longitude = 20 WHERE image_id = 1"))
+    s.commit()
+    s.close()
+    assert found(place_album_ids=[1]) == {2, 6}             # placed elsewhere: the album does not overrule
+
+
+def test_albums_for_the_search_are_those_the_user_sees():
+    s = main.db_manager.get_session()
+    s.execute(text("INSERT INTO app_user (user_id, display_name, is_admin) VALUES (2, 'u', false), (3, 'adm', true)"))
+    s.execute(text("INSERT INTO album (album_id, user_id, title, is_public, is_hidden) VALUES "
+                   "(3, 1, 'P', true, false), (4, 2, 'own', false, false), (5, 2, 'gone', false, true)"))
+    s.commit()
+    s.close()
+    assert set(main._load_albums_for_search(2)) == {3, 4}
+    assert set(main._load_albums_for_search(3)) == {1, 2, 3, 4}
+    assert set(main._load_albums_for_search(2, is_admin=True)) == {1, 2, 3, 4}
+
+
+def test_bounds_keep_the_place_and_known_albums():
+    actions = [{"type": "set_bounds", "min_lat": 1, "geocode_query": "X", "album_ids": [1, 99, "1", None]},
+               {"type": "set_bounds", "min_lat": 1}, {"type": "text_search", "query": "q"}]
+    main._keep_place_of_bounds(actions, {1: "A"})
+    assert actions[0] == {"type": "set_bounds", "min_lat": 1, "geocode_query": "X", "place": "X", "place_album_ids": [1]}
+    assert actions[1]["place_album_ids"] == [] and "place" not in actions[1]
+    assert actions[2] == {"type": "text_search", "query": "q"}
+
+
 if __name__ == "__main__":
     if not DB_URL:
         sys.exit("GEO_TEST_DATABASE_URL is not set")

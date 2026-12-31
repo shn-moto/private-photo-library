@@ -1161,6 +1161,7 @@ class TextSearchRequest(BaseModel):
     max_lat: Optional[float] = None  # Гео-фильтр: максимальная широта
     min_lon: Optional[float] = None  # Гео-фильтр: минимальная долгота
     max_lon: Optional[float] = None  # Гео-фильтр: максимальная долгота
+    place_album_ids: Optional[List[int]] = None  # With the bounds: albums taken there, their photos without coordinates pass too
     tag_ids: Optional[List[int]] = None  # Фильтр по тегам (AND: фото должно иметь ВСЕ теги)
     exclude_tag_ids: Optional[List[int]] = None  # Исключить фото с любым из этих тегов (OR: фото не должно иметь НИ ОДНОГО)
     include_hidden: bool = False  # Только для админа: включить скрытые фото (с системными тегами)
@@ -2075,6 +2076,11 @@ async def search_by_text(request: TextSearchRequest, fastapi_request: Request):
     query = request.query
     if request.translate and query.strip():
         query = await translate_query(query)
+    if request.place_album_ids:
+        # which photos are in somebody's private album is not for everybody
+        allowed = await run_in_threadpool(_load_albums_for_search, getattr(fastapi_request.state, "user_id", 1),
+                                          getattr(fastapi_request.state, "is_admin", False))
+        request.place_album_ids = [a for a in request.place_album_ids if a in allowed]
     # The model and the SQL take up to seconds: in a thread, or every other request waits
     return await run_in_threadpool(_search_by_text, request, include_hidden, query,
                                    time.perf_counter() - t_start)
@@ -2094,7 +2100,8 @@ def _search_by_text(request: TextSearchRequest, include_hidden: bool, query: str
                 'min_lat': request.min_lat,
                 'max_lat': request.max_lat,
                 'min_lon': request.min_lon,
-                'max_lon': request.max_lon
+                'max_lon': request.max_lon,
+                'album_ids': request.place_album_ids
             }
 
         # Если запрос пустой — поиск только по фильтрам (без CLIP).
@@ -3268,15 +3275,26 @@ def _build_format_filter_sql(formats: Optional[List[str]] = None) -> str:
 
 
 def _build_geo_filter_sql(geo_filters: Optional[dict] = None) -> str:
-    """Build SQL bounding-box geo filter clause."""
+    """Build SQL bounding-box geo filter clause.
+
+    album_ids: albums taken at that place. Their photos without coordinates (none, or 0,0 =
+    the heap to be placed later) pass too: 399 of the 707 photos of an album named after a
+    country had none, and a search in that country lost them (2026-12-31)."""
     if not geo_filters or geo_filters.get('min_lat') is None:
         return ""
-    return (
-        f"AND latitude >= {float(geo_filters['min_lat'])} "
+    box = (
+        f"latitude >= {float(geo_filters['min_lat'])} "
         f"AND latitude <= {float(geo_filters['max_lat'])} "
         f"AND longitude >= {float(geo_filters['min_lon'])} "
         f"AND longitude <= {float(geo_filters['max_lon'])} "
         f"AND latitude IS NOT NULL AND longitude IS NOT NULL"
+    )
+    album_ids = ','.join(str(int(a)) for a in geo_filters.get('album_ids') or [])
+    if not album_ids:
+        return f"AND {box}"
+    return (
+        f"AND (({box}) OR ((latitude IS NULL OR longitude IS NULL OR (latitude = 0 AND longitude = 0)) "
+        f"AND image_id IN (SELECT _ap.image_id FROM album_photo _ap WHERE _ap.album_id IN ({album_ids}))))"
     )
 
 
@@ -8974,6 +8992,41 @@ def _load_tags_for_ai() -> List[dict]:
         return []
 
 
+def _load_albums_for_search(user_id: int, is_admin: Optional[bool] = None) -> Dict[int, str]:
+    """{album_id: title} of the albums the user sees in the list: own + public, an admin all; no hidden ones.
+    is_admin None = look it up (the assistant may be asked for a Telegram user, not for the caller)."""
+    if not db_manager:
+        return {}
+    session = db_manager.get_session()
+    try:
+        if is_admin is None:
+            is_admin = bool(session.execute(text("SELECT is_admin FROM app_user WHERE user_id = :uid"),
+                                            {"uid": user_id}).scalar())
+        rows = session.execute(text(
+            "SELECT album_id, title FROM album WHERE NOT is_hidden "
+            "AND (:adm OR user_id = :uid OR is_public) ORDER BY title"), {"adm": bool(is_admin), "uid": user_id})
+        return {r.album_id: " ".join(r.title.split()) for r in rows}
+    except Exception as e:
+        logger.warning(f"Could not load albums for the search: {e}")
+        return {}
+    finally:
+        session.close()
+
+
+def _keep_place_of_bounds(actions: list, albums: Dict[int, str]) -> list:
+    """set_bounds of the search assistant: album_ids -> place_album_ids (known albums only), and the
+    place's name kept as "place" (the geocoding takes geocode_query out)."""
+    for action in actions:
+        if action.get("type") != "set_bounds":
+            continue
+        ids = action.pop("album_ids", None)
+        ids = ids if isinstance(ids, list) else []
+        action["place_album_ids"] = [i for i in ids if isinstance(i, int) and i in albums]
+        if action.get("geocode_query"):
+            action["place"] = action["geocode_query"]
+    return actions
+
+
 def _resolve_user_id(request: Request, telegram_id: Optional[int] = None) -> int:
     """Resolve user_id: from telegram_id (bot) or from request.state (web)."""
     if telegram_id and db_manager:
@@ -9458,7 +9511,8 @@ async def ai_assistant(request_body: AIAssistantRequest, request: Request):
         raise HTTPException(status_code=500, detail=f"Ошибка AI ассистента: {str(e)}")
 
 
-def _build_search_ai_system_prompt(persons: List[dict], current_state: dict, tags: List[dict] = None) -> str:
+def _build_search_ai_system_prompt(persons: List[dict], current_state: dict, tags: List[dict] = None,
+                                   albums: Dict[int, str] = None) -> str:
     """Build system prompt for Gemini search assistant (index.html)."""
     from datetime import date as _date
     today = _date.today().isoformat()
@@ -9470,6 +9524,8 @@ def _build_search_ai_system_prompt(persons: List[dict], current_state: dict, tag
     tag_list = "\n".join(
         [f"- ID: {t['tag_id']}, Name: {t['name']}{' (system)' if t.get('is_system') else ''}" for t in (tags or [])]
     ) if tags else "No tags in database."
+
+    album_list = "\n".join(f"- ID: {i}, Title: {title}" for i, title in (albums or {}).items()) or "No albums."
 
     return f"""You are a smart search assistant for a photo archive application.
 The user wants to search their photo collection using natural language.
@@ -9483,6 +9539,9 @@ AVAILABLE PERSONS IN DATABASE:
 
 AVAILABLE TAGS IN DATABASE:
 {tag_list}
+
+ALBUMS (used only for album_ids of set_bounds):
+{album_list}
 
 CURRENT SEARCH STATE:
 - Active query: {current_state.get('query', 'none')}
@@ -9526,9 +9585,12 @@ ACTION TYPES (use only these):
    - Use descriptive adjectives: "ancient moss-covered stone ruins" not just "ruins"
 
 2. set_bounds — limit search to a geographic area. Provide approximate GPS bounds + geocode_query for precise server-side geocoding.
-   {{"type": "set_bounds", "min_lat": float, "max_lat": float, "min_lon": float, "max_lon": float, "geocode_query": "place name"}}
+   {{"type": "set_bounds", "min_lat": float, "max_lat": float, "min_lon": float, "max_lon": float, "geocode_query": "place name", "album_ids": [int]}}
    - geocode_query: REQUIRED when bounds are based on a place name. Use the most geographically specific form (original language OK).
      Examples: "Kamieniołom Liban", "Камбоджа", "Gdańsk", "каменоломня Либан в Кракове"
+   - album_ids: many photos have no coordinates and are found only through their album. List EVERY album from
+     ALBUMS whose title says it was taken in that place or inside it (asked "Италия": "Италия 2015", "Рим, май").
+     Leave out an album of a wider area than asked (asked "Рим": not "Италия 2015") and any title you are not sure of; [] if none.
    - Your coordinates serve as fallback; the system refines them with Nominatim/OSM geocoding.
    - IMPORTANT: When the user mentions a city, country, region, or any geographic location, ALWAYS include set_bounds action.
    - Use approximate bounding box for the place (city: ~0.1-0.3 degrees, country: wider).
@@ -9648,10 +9710,11 @@ async def ai_search_assistant(request_body: AIAssistantRequest, request: Request
     try:
         persons = _load_persons_for_ai()
         tags = _load_tags_for_ai()
-        system_prompt = _build_search_ai_system_prompt(persons, request_body.current_state, tags)
+        user_id = _resolve_user_id(request, request_body.telegram_id)
+        albums = _load_albums_for_search(user_id)
+        system_prompt = _build_search_ai_system_prompt(persons, request_body.current_state, tags, albums)
 
         # Inject user family context if available
-        user_id = _resolve_user_id(request, request_body.telegram_id)
         family_ctx = _build_user_family_context(user_id)
         if family_ctx:
             system_prompt = system_prompt + "\n\n" + family_ctx
@@ -9672,6 +9735,7 @@ async def ai_search_assistant(request_body: AIAssistantRequest, request: Request
         )
         # Refine set_bounds with precise geocoding (Nominatim/Gemini)
         if result and "actions" in result:
+            _keep_place_of_bounds(result["actions"], albums)
             result["actions"] = await _refine_bounds_with_geocode(result["actions"])
         return result
     except HTTPException:

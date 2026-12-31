@@ -297,6 +297,8 @@ async def search_by_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             if k in action:
                                 search_request[k] = action[k]
                                 ai_filters_applied = True
+                        # albums taken there: their photos without coordinates count as from the place
+                        search_request["place_album_ids"] = action.get("place_album_ids") or []
                     elif atype == "set_date_range":
                         if action.get("date_from"):
                             search_request["date_from"] = action["date_from"]
